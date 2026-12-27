@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+// Derive the Ed25519 public key. The caller retains the secret seed.
+void mesh_identity_key(uint8_t key[32], const uint8_t seed[32]);
+
+// Signed direct, zero-hop chat advert. Pass the key derived from seed and a
+// validated UTF-8 name. Returns the wire length, or 0 outside 1..31 name bytes.
+size_t mesh_advert_packet(uint8_t out[255], const uint8_t seed[32],
+                          const uint8_t key[32], uint32_t timestamp,
+                          const char *name);

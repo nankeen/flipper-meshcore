@@ -1,0 +1,7 @@
+.venv/
+.ufbt/
+app/dist/
+app/.vscode/
+build/
+__pycache__/
+*.sub
