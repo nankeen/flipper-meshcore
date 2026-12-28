@@ -35,9 +35,13 @@ bool serial_start(MeshSerial *s, FuriEventFlag *events) {
   s->events = events;
   s->previous = furi_hal_usb_get_config();
   // Do not displace an active USB app or bypass a firmware USB lock.
-  if (s->previous != &usb_cdc_single ||
-      !furi_hal_usb_set_config(&usb_cdc_dual, NULL))
+  if (s->previous == &usb_cdc_dual) {
+    // Recover from an app terminated before restoring USB.
+    s->previous = &usb_cdc_single;
+  } else if (s->previous != &usb_cdc_single ||
+             !furi_hal_usb_set_config(&usb_cdc_dual, NULL)) {
     return false;
+  }
   furi_hal_cdc_set_callbacks(Port, &callbacks, s);
   return true;
 }

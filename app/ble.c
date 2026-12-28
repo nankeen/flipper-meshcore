@@ -202,7 +202,11 @@ static FuriHalBleProfileBase *profile_start(FuriHalBleProfileParams params) {
   memcpy(tx.uuid.Char_UUID_128, nus_tx_uuid, sizeof(nus_tx_uuid));
   tx.uuid_type = UUID_TYPE_128;
   tx.char_properties = CHAR_PROP_READ | CHAR_PROP_NOTIFY;
-  tx.security_permissions = ATTR_PERMISSION_AUTHEN_READ;
+  // Require authentication for both value and CCCD writes. iOS otherwise
+  // subscribes before pairing, and that subscription is not usable after
+  // the link becomes authenticated.
+  tx.security_permissions =
+      ATTR_PERMISSION_AUTHEN_READ | ATTR_PERMISSION_AUTHEN_WRITE;
   tx.gatt_evt_mask = GATT_NOTIFY_ATTRIBUTE_WRITE;
   tx.is_variable = CHAR_VALUE_LEN_VARIABLE;
   ble_gatt_characteristic_init(p->service, &tx, &p->tx);

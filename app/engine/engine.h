@@ -20,7 +20,7 @@ typedef struct {
   bool (*channel)(void *context, unsigned slot, uint8_t *hash, uint8_t key[16]);
   void (*group)(void *context, unsigned slot, uint32_t timestamp, uint8_t path,
                 const uint8_t *text, size_t len);
-  bool (*peer)(void *context, unsigned slot, uint8_t key[32]);
+  bool (*peer)(void *context, unsigned slot, uint8_t hash, uint8_t key[32]);
   bool (*message)(void *context, const uint8_t key[32], uint32_t timestamp,
                   uint8_t path, const uint8_t *text, size_t len);
   void (*ack)(void *context, uint32_t tag);

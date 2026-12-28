@@ -17,7 +17,13 @@ struct Platform : mesh::MillisecondClock, mesh::RTCClock, mesh::RNG {
   void random(uint8_t *dst, size_t len) override { io.random(ctx, dst, len); }
 };
 
-enum { PoolSize = 8, PeerSlots = 16, PathSlots = 4 };
+enum {
+  PoolSize = 8,
+  MaxContacts = 100,
+  MatchSlots = 8,
+  PathSlots = 8,
+  MaxChannels = 40
+};
 struct Pool : mesh::PacketManager {
   enum State { Free, Taken, In, Out };
   struct Slot {
@@ -136,17 +142,25 @@ struct Seen : mesh::MeshTables {
 
 struct Bridge : mesh::Radio {
   Platform &p;
-  uint8_t incoming[MAX_TRANS_UNIT];
-  size_t size = 0;
+  // Peer matching runs only after recvRaw has copied out the frame: the stock
+  // scorer never queues delayed RX. A frame waiting on TX can use these bytes.
+  struct Match {
+    uint8_t key[32], secret[32];
+  } matches[MatchSlots];
+  static_assert(sizeof(matches) >= MAX_TRANS_UNIT);
+  const void *incoming = nullptr;
+  uint8_t size = 0;
   bool app = false, transmitting = false, sent = false;
   explicit Bridge(Platform &platform) : p(platform) {}
   int recvRaw(uint8_t *data, int capacity) override {
-    size_t n = size;
+    const int n = size;
+    const void *frame = incoming;
     size = 0;
-    if (n > static_cast<size_t>(capacity))
+    incoming = nullptr;
+    if (!n || n > capacity)
       return 0;
-    memcpy(data, incoming, n);
-    return static_cast<int>(n);
+    memcpy(data, frame, n);
+    return n;
   }
   uint32_t getEstAirtimeFor(int len) override {
     // Stock TX: 32 preamble, 2 sync, 2.25 downchirps at SF8/BW62.5,
@@ -183,10 +197,6 @@ struct Engine final : Platform, Bridge, Pool, Seen, mesh::Mesh {
     uint8_t key[32], path[MAX_PATH_SIZE], length;
   } routes[PathSlots]{};
   unsigned route_head = 0;
-  struct Match {
-    uint8_t key[32], secret[32];
-  } matches[PeerSlots];
-  unsigned matched = 0;
   mesh::Packet *app_packet = nullptr;
   // The earliest due packet is chosen by the Dispatcher. Inform the radio
   // whether it will send an app request or an autonomous response.
@@ -223,10 +233,10 @@ struct Engine final : Platform, Bridge, Pool, Seen, mesh::Mesh {
     Mesh::loop();
   }
   int searchPeersByHash(const uint8_t *hash) override {
-    matched = 0;
-    for (unsigned i = 0; i < PeerSlots; ++i) {
+    int matched = 0;
+    for (unsigned i = 0; i < MaxContacts && matched < MatchSlots; ++i) {
       auto &m = matches[matched];
-      if (io.peer(ctx, i, m.key) && m.key[0] == *hash &&
+      if (io.peer(ctx, i, *hash, m.key) &&
           self_id.calcSharedSecret(m.secret, m.key))
         ++matched;
     }
@@ -238,7 +248,7 @@ struct Engine final : Platform, Bridge, Pool, Seen, mesh::Mesh {
   int searchChannelsByHash(const uint8_t *hash, mesh::GroupChannel channels[],
                            int max_matches) override {
     int n = 0;
-    for (unsigned i = 0; i < 8 && n < max_matches; ++i) {
+    for (unsigned i = 0; i < MaxChannels && n < max_matches; ++i) {
       uint8_t id, key[16];
       if (!io.channel(ctx, i, &id, key) || id != *hash)
         continue;
@@ -259,7 +269,7 @@ struct Engine final : Platform, Bridge, Pool, Seen, mesh::Mesh {
       --len;
     if (len == 5)
       return;
-    for (unsigned i = 0; i < 8; ++i) {
+    for (unsigned i = 0; i < MaxChannels; ++i) {
       uint8_t id, key[16];
       if (io.channel(ctx, i, &id, key) && id == channel.hash[0] &&
           !memcmp(key, channel.secret, sizeof(key))) {
@@ -364,14 +374,19 @@ void engine_loop(Engine *e) {
     e->poll();
 }
 void engine_rx(Engine *e, const uint8_t *data, size_t len) {
-  if (!e || !len || len > sizeof(e->incoming))
+  if (!e || !len || len > MAX_TRANS_UNIT)
     return;
   e->poll();
   if (e->size)
     return; // Only one frame can wait for an in-progress TX.
-  memcpy(e->incoming, data, len);
-  e->size = len;
+  e->incoming = data;
+  e->size = static_cast<uint8_t>(len);
   e->poll();
+  if (e->size) {
+    // The dispatcher is still waiting on TX; the caller owns data.
+    memcpy(e->matches, data, len);
+    e->incoming = e->matches;
+  }
 }
 void engine_tx_result(Engine *e, bool success) {
   if (e && e->transmitting) {
@@ -381,7 +396,7 @@ void engine_tx_result(Engine *e, bool success) {
 }
 bool engine_advert(Engine *e, const uint8_t *data, size_t len) {
   return e && e->available() &&
-         e->start(e->createAdvert(e->self_id, data, len), nullptr, false);
+         e->start(e->createAdvert(e->self_id, data, len), nullptr, true);
 }
 bool engine_group(Engine *e, const uint8_t key[16], uint8_t hash,
                   uint32_t timestamp, const char *text) {
@@ -399,7 +414,7 @@ bool engine_group(Engine *e, const uint8_t key[16], uint8_t hash,
   memcpy(channel.secret, key, 16);
   return e->start(
       e->createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, channel, data, n + 5),
-      nullptr, false);
+      nullptr, true);
 }
 bool engine_direct(Engine *e, const uint8_t key[32], uint32_t timestamp,
                    uint8_t attempt, const uint8_t *text, size_t len,

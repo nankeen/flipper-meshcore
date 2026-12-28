@@ -15,7 +15,7 @@ struct Endpoint {
   uint8_t raw[255];
   size_t size;
   unsigned delivered, groups, completed, failed, acks;
-  uint32_t ack;
+  uint32_t ack, group_timestamp;
   bool on;
 };
 
@@ -43,14 +43,16 @@ static bool channel(void *, unsigned slot, uint8_t *hash, uint8_t key[16]) {
 }
 static void group(void *p, unsigned slot, uint32_t timestamp, uint8_t,
                   const uint8_t *text, size_t len) {
-  assert(slot == 3 && timestamp == 1700000000);
+  auto &e = *static_cast<Endpoint *>(p);
+  assert(slot == 3 && timestamp == e.group_timestamp);
   assert(len == 8 && !memcmp(text, "FZ: Test", len));
-  ++static_cast<Endpoint *>(p)->groups;
+  ++e.groups;
 }
-static bool peer(void *p, unsigned slot, uint8_t key[32]) {
-  if (slot)
+static bool peer(void *p, unsigned slot, uint8_t hash, uint8_t key[32]) {
+  const uint8_t *candidate = static_cast<Endpoint *>(p)->peer;
+  if (slot != 99 || candidate[0] != hash)
     return false;
-  memcpy(key, static_cast<Endpoint *>(p)->peer, 32);
+  memcpy(key, candidate, 32);
   return true;
 }
 static bool message(void *p, const uint8_t key[32], uint32_t stamp, uint8_t,
@@ -86,6 +88,8 @@ static void move(Endpoint &from, Endpoint &to) {
 
 int main() {
   Endpoint a{}, b{};
+  b.group_timestamp = 1700000000;
+  a.group_timestamp = b.group_timestamp + 1;
   uint8_t sa[32] = {1}, sb[32] = {2};
   a.now = b.now =
       0xffffff00u; // exercise deadline wrap as part of the round trip
@@ -143,6 +147,22 @@ int main() {
   assert(decoded.verified && !strcmp(decoded.text, "Alice"));
   move(a, b);
   assert(a.completed == 4 && b.groups == 1 && !b.size);
+
+  // A live TX can defer one receive. The caller's scratch packet may be
+  // reused immediately, and a second frame must not replace the first.
+  assert(engine_advert(a.engine, app, size));
+  engine_loop(a.engine);
+  assert(a.size);
+  uint8_t incoming[255];
+  size_t n = mesh_channel_packet(incoming, a.group_timestamp, "FZ: Test");
+  engine_rx(a.engine, incoming, n);
+  assert(!a.groups);
+  n = mesh_channel_packet(incoming, a.group_timestamp + 1, "FZ: Test");
+  engine_rx(a.engine, incoming, n);
+  memset(incoming, 0, sizeof(incoming));
+  engine_tx_result(a.engine, true);
+  engine_loop(a.engine);
+  assert(a.completed == 5 && a.groups == 1);
   engine_free(a.engine);
   engine_free(b.engine);
   puts("Engine: TX toggle, stock-radio bridge, flood DM, path return, routed "

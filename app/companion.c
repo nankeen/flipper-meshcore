@@ -4,7 +4,9 @@
 #include "companion.h"
 #include "bench.h"
 #include "engine/engine.h"
+#include "inbox.h"
 #include "mesh/channel.h"
+#include "mesh/crypto_port.h"
 #include "mesh/identity.h"
 #include "node.h"
 #include "serial.h"
@@ -14,13 +16,7 @@
 #include <string.h>
 #include <toolbox/saved_struct.h>
 
-enum {
-  MaxContacts = 16,
-  InboxSize = 12,
-  ContactSize = 148,
-  MaxLine = 159,
-  MaxChannels = 8
-};
+enum { MaxContacts = 100, ContactSize = 148, MaxLine = 159, MaxChannels = 40 };
 enum { Unsupported = 1, NotFound, Full, BadState, FileError, Illegal };
 enum { Starting, Ready, Active, NoUsb, NoIdentity };
 typedef struct {
@@ -29,15 +25,13 @@ typedef struct {
   uint32_t timestamp, latitude, longitude, modified;
 } Contact;
 typedef struct {
+  uint32_t modified; // Zero marks an empty slot.
+  uint8_t prefix[6];
+} ContactIndexEntry;
+typedef struct {
   uint32_t modified;
   uint8_t size, data[134];
 } Advert;
-typedef struct {
-  uint32_t timestamp;
-  uint8_t path, channel, peer[6];
-  bool direct;
-  char text[SerialMax - 16 + 1];
-} Message;
 struct Companion {
   MeshSerial usb;
   MeshBle *ble;
@@ -52,7 +46,6 @@ struct Companion {
   atomic_bool tx_enabled, rx_busy;
   Engine *engine;
   int8_t tx_power;
-  char channel_names[MaxChannels][32];
   MeshChannel channels[MaxChannels];
   FuriMessageQueue *outbound;
   uint8_t version[2];
@@ -64,10 +57,12 @@ struct Companion {
     bool active;
   } ack[2];
   uint8_t origin;
-  Contact contacts[MaxContacts];
+  ContactIndexEntry contact_index[MaxContacts];
   uint32_t lastmod;
-  Message inbox[InboxSize];
-  unsigned first, count;
+  unsigned inbox_count;
+  bool inbox_ready;
+  uint8_t delivered_dm[InboxLimit][8];
+  uint8_t delivered_count, delivered_head;
 };
 
 static uint32_t get32(const uint8_t *b) {
@@ -121,20 +116,34 @@ static void contact_from_advert(Contact *ct, const MeshPacket *p,
   ct->modified = modified;
 }
 
-static void install(Companion *c, unsigned i, const MeshPacket *p,
-                    uint32_t modified) {
-  contact_from_advert(&c->contacts[i], p, modified);
+static void index_contact(Companion *c, unsigned i, const uint8_t key[32],
+                          uint32_t modified) {
+  ContactIndexEntry *entry = &c->contact_index[i];
+  memcpy(entry->prefix, key, sizeof(entry->prefix));
+  entry->modified = modified;
   if (modified > c->lastmod)
     c->lastmod = modified;
 }
-static int find(Companion *c, const uint8_t *key) {
-  for (int i = 0; i < MaxContacts; i++) {
-    Contact *ct = &c->contacts[i];
-    if (key ? ct->modified && !memcmp(key, ct->key, 32) : !ct->modified)
-      return i;
+
+static bool load_advert(unsigned index, Advert *a);
+static bool load_contact(unsigned index, Contact *ct);
+
+static int find(const Companion *c, const uint8_t *key) {
+  for (int i = 0; i < MaxContacts; ++i) {
+    const ContactIndexEntry *entry = &c->contact_index[i];
+    if (!key) {
+      if (!entry->modified)
+        return i;
+    } else if (entry->modified &&
+               !memcmp(key, entry->prefix, sizeof(entry->prefix))) {
+      Advert advert;
+      if (load_advert(i, &advert) && !memcmp(key, advert.data + 2, 32))
+        return i;
+    }
   }
   return -1;
 }
+
 static void contact_frame(uint8_t buf[ContactSize], const Contact *ct,
                           uint8_t code) {
   memset(buf, 0, ContactSize);
@@ -173,14 +182,18 @@ static void list_contacts(Companion *c, uint32_t since) {
   uint8_t buf[5] = {2};
   unsigned count = 0;
   for (unsigned i = 0; i < MaxContacts; i++)
-    if (c->contacts[i].modified)
+    if (c->contact_index[i].modified)
       count++;
   put32(buf + 1, count);
   if (!reply(c, buf, 5))
     return;
   for (unsigned i = 0; i < MaxContacts; i++) {
-    Contact *ct = &c->contacts[i];
-    if (ct->modified > since && !contact_reply(c, ct, 3))
+    if (c->contact_index[i].modified <= since)
+      continue;
+    Contact ct;
+    if (!load_contact(i, &ct))
+      return status(c, FileError);
+    if (!contact_reply(c, &ct, 3))
       return;
   }
   buf[0] = 4;
@@ -206,8 +219,11 @@ static uint8_t learn(Companion *c, const MeshPacket *p, uint32_t received,
       push(c, 0x90);
     return Full;
   }
-  if (!fresh && c->contacts[index].timestamp >= p->timestamp)
-    return 0;
+  if (!fresh) {
+    Contact old;
+    if (load_contact(index, &old) && old.timestamp >= p->timestamp)
+      return 0;
+  }
   Advert a = {.modified = received > c->lastmod ? received : c->lastmod + 1,
               .size = p->advert_size + 2,
               .data = {0x12, 0}};
@@ -216,20 +232,44 @@ static uint8_t learn(Companion *c, const MeshPacket *p, uint32_t received,
   contact_path(path, index);
   if (!saved_struct_save(path, &a, sizeof(a), 0x41, 1))
     return FileError;
-  install(c, index, p, a.modified);
+  index_contact(c, index, p->key, a.modified);
   if (notify) {
-    if (fresh)
-      broadcast_contact(c, &c->contacts[index], 0x8a);
-    else
+    if (fresh) {
+      Contact discovered;
+      contact_from_advert(&discovered, p, a.modified);
+      broadcast_contact(c, &discovered, 0x8a);
+    } else {
       broadcast_advert(c, p->key);
+    }
   }
   return 0;
 }
 static bool load_advert(unsigned index, Advert *a) {
   char path[64];
   contact_path(path, index);
-  return saved_struct_load(path, a, sizeof(*a), 0x41, 1) &&
-         a->size <= sizeof(a->data) && a->modified;
+  return saved_struct_load(path, a, sizeof(*a), 0x41, 1) && a->size >= 103 &&
+         a->size <= sizeof(a->data) && a->modified && a->data[0] == 0x12 &&
+         a->data[1] == 0;
+}
+static bool load_contact(unsigned index, Contact *ct) {
+  Advert a;
+  if (!load_advert(index, &a))
+    return false;
+  MeshPacket p;
+  mesh_parse(&p, a.data, a.size);
+  if (!p.verified)
+    return false;
+  contact_from_advert(ct, &p, a.modified);
+  return true;
+}
+static void contacts_index_load(Companion *c) {
+  // The per-contact records are authoritative. Rebuild the small prefix
+  // index instead of trusting a second, independently written snapshot.
+  for (unsigned i = 0; i < MaxContacts; ++i) {
+    Advert a;
+    if (load_advert(i, &a))
+      index_contact(c, i, a.data + 2, a.modified);
+  }
 }
 
 void companion_receive(Companion *c, MeshPacket *p, const uint8_t *data,
@@ -258,96 +298,123 @@ static bool engine_rx_busy(void *context) {
   return ((const Companion *)context)->rx_busy;
 }
 
+static bool channel_configured(const Companion *c, unsigned slot) {
+  static const uint8_t zero[16] = {0};
+  return slot < MaxChannels &&
+         memcmp(c->channels[slot].key, zero, sizeof(zero)) != 0;
+}
+
 static bool engine_channel(void *context, unsigned slot, uint8_t *hash,
                            uint8_t key[16]) {
   Companion *c = context;
-  if (slot >= MaxChannels || !c->channel_names[slot][0])
+  if (!channel_configured(c, slot))
     return false;
   *hash = c->channels[slot].hash;
   memcpy(key, c->channels[slot].key, 16);
   return true;
 }
 
-static Message *reserve_message(Companion *c) {
-  Message *m = &c->inbox[(c->first + c->count) % InboxSize];
-  if (c->count == InboxSize)
-    c->first = (c->first + 1) % InboxSize;
-  else
-    ++c->count;
-  return m;
+static bool queue_message(Companion *c, const InboxMessage *m) {
+  if (!c->inbox_ready || !inbox_push(c->storage, &c->inbox_count, m)) {
+    FURI_LOG_W("MeshInbox", "Could not persist received message");
+    return false;
+  }
+  push(c, 0x83);
+  return true;
 }
 
 static void engine_group_recv(void *context, unsigned slot, uint32_t timestamp,
                               uint8_t path, const uint8_t *text, size_t len) {
-  Companion *c = context;
-  if (len >= sizeof(c->inbox[0].text) || !mesh_text_valid(text, len))
+  InboxMessage m = {.timestamp = timestamp, .path = path, .channel = slot};
+  if (len >= sizeof(m.text) || !mesh_text_valid(text, len))
     return;
-  Message *m = reserve_message(c);
-  m->direct = false;
-  m->channel = slot;
-  m->timestamp = timestamp;
-  m->path = path;
-  memcpy(m->text, text, len);
-  m->text[len] = 0;
-  push(c, 0x83);
+  memcpy(m.text, text, len);
+  queue_message(context, &m);
 }
 
-static bool engine_peer(void *context, unsigned slot, uint8_t key[32]) {
+static bool engine_peer(void *context, unsigned slot, uint8_t hash,
+                        uint8_t key[32]) {
   Companion *c = context;
-  if (slot >= MaxContacts || !c->contacts[slot].modified)
+  if (slot >= MaxContacts)
     return false;
-  memcpy(key, c->contacts[slot].key, 32);
+  const ContactIndexEntry *entry = &c->contact_index[slot];
+  if (!entry->modified || entry->prefix[0] != hash)
+    return false;
+  Contact contact;
+  if (!load_contact(slot, &contact) ||
+      memcmp(entry->prefix, contact.key, sizeof(entry->prefix)))
+    return false;
+  memcpy(key, contact.key, 32);
   return true;
+}
+
+static void dm_fingerprint(uint8_t digest[32], const InboxMessage *m) {
+  uint8_t header[10];
+  put32(header, m->timestamp);
+  memcpy(header + 4, m->peer, 6);
+  mesh_crypto_sha256_parts(digest, header, sizeof(header),
+                           (const uint8_t *)m->text, strlen(m->text));
 }
 
 static bool engine_message(void *context, const uint8_t key[32],
                            uint32_t timestamp, uint8_t path,
                            const uint8_t *text, size_t len) {
   Companion *c = context;
-  if (len >= sizeof(c->inbox[0].text) || !mesh_text_valid(text, len))
+  InboxMessage m = {.timestamp = timestamp, .path = path, .direct = 1};
+  if (len >= sizeof(m.text) || !mesh_text_valid(text, len))
     return false;
-  for (unsigned i = 0; i < InboxSize; ++i) {
-    const Message *m = &c->inbox[i];
-    if (m->direct && m->timestamp == timestamp && !memcmp(m->peer, key, 6) &&
-        strlen(m->text) == len && !memcmp(m->text, text, len))
+  memcpy(m.peer, key, sizeof(m.peer));
+  memcpy(m.text, text, len);
+  // A peer may retry after the app has already drained its message. Keep
+  // only a short fingerprint of delivered DMs, not their plaintext.
+  uint8_t digest[32];
+  dm_fingerprint(digest, &m);
+  for (unsigned i = 0; i < c->delivered_count; ++i)
+    if (!memcmp(digest, c->delivered_dm[i], sizeof(c->delivered_dm[i])))
       return true;
-  }
-  Message *m = reserve_message(c);
-  m->direct = true;
-  m->timestamp = timestamp;
-  m->path = path;
-  memcpy(m->peer, key, 6);
-  memcpy(m->text, text, len);
-  m->text[len] = 0;
-  push(c, 0x83);
-  return true;
+  if (c->inbox_count && inbox_contains(c->storage, &m))
+    return true;
+  return queue_message(c, &m);
 }
 
 static void next_message(Companion *c) {
-  if (!c->count) {
+  if (!c->inbox_ready)
+    return status(c, FileError);
+  if (!c->inbox_count) {
     reply(c, (const uint8_t[]){10}, 1);
     return;
   }
-  Message *m = &c->inbox[c->first];
+  InboxMessage m;
+  if (!inbox_peek(c->storage, &m))
+    return status(c, FileError);
   bool v3 = c->version[c->origin] >= 3;
-  uint8_t buf[SerialMax] = {m->direct ? (v3 ? 16 : 7) : (v3 ? 17 : 8)};
+  uint8_t buf[SerialMax] = {m.direct ? (v3 ? 16 : 7) : (v3 ? 17 : 8)};
   size_t start =
       v3 ? 4 : 1; // SNR unavailable on the CC1101; reserved fields zero
-  if (m->direct) {
-    memcpy(buf + start, m->peer, 6);
+  if (m.direct) {
+    memcpy(buf + start, m.peer, 6);
     start += 6;
   } else {
-    buf[start++] = m->channel;
+    buf[start++] = m.channel;
   }
-  buf[start++] = m->path;
+  buf[start++] = m.path;
   buf[start++] = 0; // Plain text.
-  put32(buf + start, m->timestamp);
+  put32(buf + start, m.timestamp);
   start += 4;
-  size_t len = strlen(m->text);
-  memcpy(buf + start, m->text, len);
-  if (reply(c, buf, start + len)) {
-    c->first = (c->first + 1) % InboxSize;
-    c->count--;
+  size_t len = strlen(m.text);
+  memcpy(buf + start, m.text, len);
+  if (!reply(c, buf, start + len))
+    return;
+  if (!inbox_pop(c->storage, &c->inbox_count)) {
+    FURI_LOG_W("MeshInbox", "Delivered message remains queued");
+  } else if (m.direct) {
+    uint8_t digest[32];
+    dm_fingerprint(digest, &m);
+    memcpy(c->delivered_dm[c->delivered_head], digest,
+           sizeof(c->delivered_dm[0]));
+    c->delivered_head = (c->delivered_head + 1) % InboxLimit;
+    if (c->delivered_count < InboxLimit)
+      ++c->delivered_count;
   }
 }
 
@@ -368,10 +435,20 @@ static bool channel_valid(const uint8_t record[48]) {
                          : memcmp(record + 32, zero, 16) == 0);
 }
 
-static void install_channel(Companion *c, unsigned slot,
-                            const uint8_t record[48]) {
-  strcpy(c->channel_names[slot], (const char *)record);
-  mesh_channel_init(&c->channels[slot], record + 32);
+static bool load_channel(Companion *c, unsigned slot, uint8_t record[48]) {
+  char path[64];
+  channel_path(path, slot);
+  if (saved_struct_load(path, record, 48, 0x47, 1) && channel_valid(record))
+    return true;
+  if (storage_common_stat(c->storage, path, NULL) != FSE_NOT_EXIST)
+    return false;
+  memset(record, 0, 48);
+  if (slot < 2) {
+    strcpy((char *)record, slot ? "#test" : "Public");
+    memcpy(record + 32, slot ? mesh_test_channel.key : mesh_public_channel.key,
+           16);
+  }
+  return true;
 }
 
 static uint32_t session(const Companion *c, bool ble) {
@@ -480,7 +557,8 @@ static void submit(Companion *c, const uint8_t *cmd, size_t len) {
       return status(c, Illegal);
     int peer = -1;
     for (unsigned i = 0; i < MaxContacts; ++i) {
-      if (!c->contacts[i].modified || memcmp(c->contacts[i].key, cmd + 7, 6))
+      if (!c->contact_index[i].modified ||
+          memcmp(c->contact_index[i].prefix, cmd + 7, 6))
         continue;
       if (peer >= 0)
         return status(c, Illegal); // ambiguous prefix
@@ -488,13 +566,16 @@ static void submit(Companion *c, const uint8_t *cmd, size_t len) {
     }
     if (peer < 0)
       return status(c, NotFound);
+    Contact contact;
+    if (!load_contact(peer, &contact) || memcmp(contact.key, cmd + 7, 6))
+      return status(c, FileError);
     queued =
-        engine_direct(c->engine, c->contacts[peer].key, get32(cmd + 3), cmd[2],
-                      cmd + 13, len - 13, &c->pending_tag, &c->pending_flood);
+        engine_direct(c->engine, contact.key, get32(cmd + 3), cmd[2], cmd + 13,
+                      len - 13, &c->pending_tag, &c->pending_flood);
   } else if (cmd[0] == 3) {
     if (len < 8 || cmd[1] || !mesh_text_valid(cmd + 7, len - 7))
       return status(c, Illegal);
-    if (cmd[2] >= MaxChannels || !c->channel_names[cmd[2]][0])
+    if (!channel_configured(c, cmd[2]))
       return status(c, NotFound);
     char line[MaxLine + 1];
     size_t n = strlen(c->name);
@@ -544,7 +625,7 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
     buf[3] = MaxChannels;
     memcpy(buf + 8, __DATE__, 11);
     strcpy((char *)buf + 20, "Flipper Zero CC1101");
-    strcpy((char *)buf + 60, "Flipper-MC 0.6.0");
+    strcpy((char *)buf + 60, "Flipper-MC 0.7.1");
     // Match the current wire size. Client repeat and path mode remain zero;
     // this companion does not advertise those newer capabilities.
     reply(c, buf, 82);
@@ -573,7 +654,7 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
     size_t n = strlen(c->name);
     memcpy(buf + 58, c->name, n);
     reply(c, buf, 58 + n);
-    if (c->count)
+    if (c->inbox_count)
       reply(c, (const uint8_t[]){0x83}, 1);
     return;
   }
@@ -661,14 +742,17 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
     if (i < 0)
       return status(c, NotFound);
     if (cmd[0] == 30) {
-      contact_reply(c, &c->contacts[i], 3);
+      Contact ct;
+      if (!load_contact(i, &ct))
+        return status(c, FileError);
+      contact_reply(c, &ct, 3);
       return;
     }
     char path[64];
     contact_path(path, i);
     if (storage_common_remove(c->storage, path) != FSE_OK)
       return status(c, FileError);
-    c->contacts[i].modified = 0;
+    c->contact_index[i].modified = 0;
     return status(c, 0);
   }
   case 17: {
@@ -723,8 +807,8 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
       return status(c, NotFound);
     buf[0] = 18;
     buf[1] = cmd[1];
-    strcpy((char *)buf + 2, c->channel_names[cmd[1]]);
-    memcpy(buf + 34, c->channels[cmd[1]].key, 16);
+    if (!load_channel(c, cmd[1], buf + 2))
+      return status(c, FileError);
     reply(c, buf, 50);
     return;
   case 32: {
@@ -734,27 +818,18 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
       break;
     if (cmd[1] >= MaxChannels)
       return status(c, NotFound);
+    // Remove old-key messages first so they can never be shown in the new
+    // channel.
+    if (memcmp(c->channels[cmd[1]].key, cmd + 34, 16) &&
+        (!c->inbox_ready ||
+         (c->inbox_count &&
+          !inbox_clear_channel(c->storage, &c->inbox_count, cmd[1]))))
+      return status(c, FileError);
     char path[64];
     channel_path(path, cmd[1]);
     if (!saved_struct_save(path, cmd + 2, 48, 0x47, 1))
       return status(c, FileError);
-    install_channel(c, cmd[1], cmd + 2);
-    // Purge queued and recently drained messages belonging to the old slot.
-    for (unsigned i = 0; i < InboxSize; ++i)
-      if (!c->inbox[i].direct && c->inbox[i].channel == cmd[1])
-        c->inbox[i].text[0] = '\0';
-    unsigned kept = 0;
-    for (unsigned i = 0; i < c->count; ++i) {
-      unsigned src = (c->first + i) % InboxSize;
-      if (!c->inbox[src].text[0])
-        continue;
-      unsigned dst = (c->first + kept++) % InboxSize;
-      if (dst != src) {
-        c->inbox[dst] = c->inbox[src];
-        c->inbox[src].text[0] = '\0';
-      }
-    }
-    c->count = kept;
+    mesh_channel_init(&c->channels[cmd[1]], cmd + 34);
     return status(c, 0);
   }
   case 38: { // Contact discovery and location policy; no telemetry or
@@ -836,32 +911,12 @@ void companion_start(Companion *c, Storage *storage, FuriEventFlag *events) {
       (sf == RxSf7 || sf == RxSf8))
     companion_select_band(c, sf);
   for (unsigned i = 0; i < MaxChannels; ++i) {
-    char path[64];
     uint8_t record[48];
-    channel_path(path, i);
-    if (saved_struct_load(path, record, sizeof(record), 0x47, 1) &&
-        channel_valid(record)) {
-      install_channel(c, i, record);
-    } else if (storage_common_stat(storage, path, NULL) == FSE_NOT_EXIST) {
-      // Standard MeshCore layout: slot 0 is Public, slot 1 is our test channel.
-      if (i == 0) {
-        strcpy(c->channel_names[0], "Public");
-        c->channels[0] = mesh_public_channel;
-      } else if (i == 1) {
-        strcpy(c->channel_names[1], "#test");
-        c->channels[1] = mesh_test_channel;
-      }
-    }
+    if (load_channel(c, i, record))
+      mesh_channel_init(&c->channels[i], record + 32);
   }
-  for (unsigned i = 0; i < MaxContacts; i++) {
-    Advert a;
-    if (!load_advert(i, &a))
-      continue;
-    MeshPacket p;
-    mesh_parse(&p, a.data, a.size);
-    if (p.verified)
-      install(c, i, &p, a.modified);
-  }
+  contacts_index_load(c);
+  c->inbox_ready = inbox_open(storage, &c->inbox_count);
   c->engine = engine_alloc(c->node.seed, &engine_hooks, c);
   c->usb_ready = serial_start(&c->usb, events);
   c->ble_ready = ble_start(c->ble, events, ble_command, c);

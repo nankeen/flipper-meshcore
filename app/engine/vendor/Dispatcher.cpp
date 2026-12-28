@@ -9,8 +9,6 @@
 #include <Arduino.h>
 #endif
 
-#include <math.h>
-
 namespace mesh {
 
 #define MAX_RX_DELAY_MILLIS 32000 // 32 seconds
@@ -66,13 +64,11 @@ void Dispatcher::updateTxBudget() {
   }
 }
 
-int Dispatcher::calcRxDelay(float score, uint32_t air_time) const {
-  const float delay = (powf(10.0f, 0.85f - score) - 1.0f) * air_time;
-  if (!(delay > 0))
-    return 0;
-  if (delay >= MAX_RX_DELAY_MILLIS)
-    return MAX_RX_DELAY_MILLIS;
-  return static_cast<int>(delay);
+int Dispatcher::calcRxDelay(float, uint32_t) const {
+  // Flipper's bridge has no SNR estimator and always scores 1.0. The old
+  // expression 10^(0.85 - 1) - 1 is negative, so it clamps to zero for any
+  // airtime. A radio with variable scores needs its own delay policy.
+  return 0;
 }
 
 uint32_t Dispatcher::getCADFailRetryDelay() const { return 200; }

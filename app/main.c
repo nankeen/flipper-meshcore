@@ -259,6 +259,8 @@ int32_t meshcore_rx_app(void *args) {
   Companion *usb = traffic_companion(app.traffic);
   Stats stats = {0};
   bool paused = false, tx_warning = false;
+  bool have_pending = false;
+  RadioRequest pending = {0};
   History history = {0};
   const char *notice = NULL;
   uint32_t notice_start = 0, last_tx = 0;
@@ -291,10 +293,10 @@ int32_t meshcore_rx_app(void *args) {
           tx_warning = true;
           furi_mutex_acquire(app.lock, FuriWaitForever);
           snprintf(app.lines[0], 32, "Enable stock-radio TX?");
-          snprintf(app.lines[1], 32, "Shielded bench only");
-          snprintf(app.lines[2], 32, "May transmit auto ACKs");
-          snprintf(app.lines[3], 32, "OK: enable TX");
-          snprintf(app.lines[4], 32, "Back: keep TX off");
+          snprintf(app.lines[1], 32, "TX is EXPERIMENTAL");
+          snprintf(app.lines[2], 32, "Shielded bench only");
+          snprintf(app.lines[3], 32, "May transmit auto ACKs");
+          snprintf(app.lines[4], 32, "OK: enable  Back: off");
           furi_mutex_release(app.lock);
           view_port_update(view);
         }
@@ -352,29 +354,6 @@ int32_t meshcore_rx_app(void *args) {
     }
     if (paused)
       continue;
-    RadioRequest request;
-    if (companion_take(usb, &request)) {
-      TxWave *wave = NULL;
-      bool complete = false;
-      notice = "App TX cancelled";
-      if (request.size && !rx.active && sf == RxSf8 &&
-          companion_tx_enabled(usb)) {
-        subghz_devices_stop_async_rx(radio);
-        subghz_devices_idle(radio);
-        notice = bench_prepare(&wave, request.bytes, request.size);
-        if (!notice) {
-          notice = "TX disabled";
-          if (companion_can_send(usb, &request)) {
-            last_tx = furi_get_tick();
-            notice = bench_send(wave, request.tx_power, &complete);
-          }
-          free(wave);
-        }
-        listen(radio, &app, &rx, sf);
-      }
-      traffic_tx(app.traffic, &request, notice, complete);
-      notice_start = next_draw = furi_get_tick();
-    }
     uint32_t words[64];
     size_t bytes = furi_stream_buffer_receive(app.pulses, words, sizeof(words),
                                               furi_ms_to_ticks(1));
@@ -399,6 +378,35 @@ int32_t meshcore_rx_app(void *args) {
       }
     }
     companion_rx_busy(usb, rx.active);
+    // Defer a queued frame until any current receive is complete. The RF
+    // stays in RX continuously while the toggle is enabled.
+    if (!rx.active) {
+      if (!have_pending && companion_take(usb, &pending))
+        have_pending = true;
+      if (have_pending) {
+        RadioRequest request = pending;
+        have_pending = false;
+        TxWave *wave = NULL;
+        bool complete = false;
+        notice = "App TX cancelled";
+        if (request.size && sf == RxSf8 && companion_tx_enabled(usb)) {
+          subghz_devices_stop_async_rx(radio);
+          subghz_devices_idle(radio);
+          notice = bench_prepare(&wave, request.bytes, request.size);
+          if (!notice) {
+            notice = "TX disabled";
+            if (companion_can_send(usb, &request)) {
+              last_tx = furi_get_tick();
+              notice = bench_send(wave, request.tx_power, &complete);
+            }
+            free(wave);
+          }
+          listen(radio, &app, &rx, sf);
+        }
+        traffic_tx(app.traffic, &request, notice, complete);
+        notice_start = next_draw = furi_get_tick();
+      }
+    }
     if (bytes)
       furi_delay_tick(1); // Let the low-priority USB/SD worker make progress.
     uint32_t now = furi_get_tick();
