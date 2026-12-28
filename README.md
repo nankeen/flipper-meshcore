@@ -46,4 +46,4 @@ app entry.
 
 ## Credits
 
-- Inspired and builds on https://github.com/PaulTimmins/Flipper-LoRa-Detect
+- Inspired by and builds on https://github.com/PaulTimmins/Flipper-LoRa-Detect
