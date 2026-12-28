@@ -17,3 +17,7 @@ A MeshCore companion for the Flipper Zero using its stock CC1101 radio, with USB
 - 24-message persistent offline inbox.
 - Upstream MeshCore routing engine for adverts, channel messages, direct messages, path discovery, and acknowledgements.
 - No repeater forwarding and no native LoRa transmit backend.
+
+## Credits
+
+- Inspired and builds on https://github.com/PaulTimmins/Flipper-LoRa-Detect
