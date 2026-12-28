@@ -955,7 +955,7 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
     if (len != 2)
       break;
     int requested = cmd[1] < 128 ? cmd[1] : (int)cmd[1] - 256;
-    if (requested < BenchMinDbm || requested > BenchMaxDbm)
+    if (!tx_power_valid(requested))
       break;
     int8_t nominal = bench_power(requested);
     if (nominal != c->tx_power) {

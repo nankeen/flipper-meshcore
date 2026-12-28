@@ -13,24 +13,8 @@ static const uint8_t ook[] = {
     0x12, 0x30, 0x13, 0x00, 0x14, 0x00, 0x18, 0x18, 0x1D, 0x91, 0x21, 0xB6,
     0x22, 0x11, 0,    0,    0,    0x03, 0,    0,    0,    0,    0,    0};
 
-// CC1101 PA settings from Flipper's 868 MHz table. These are nominal
-// carrier levels, not measured LoRa sideband power.
-static const struct {
-  int8_t dbm;
-  uint8_t reg;
-} power_levels[] = {{0, 0x50},   {-6, 0x37},  {-10, 0x26},
-                    {-15, 0x1d}, {-20, 0x17}, {-30, 0x03}};
-
-static unsigned power_index(int dbm) {
-  unsigned i = 0;
-  while (i + 1 < sizeof(power_levels) / sizeof(power_levels[0]) &&
-         power_levels[i].dbm > dbm)
-    ++i;
-  return i;
-}
-
 int bench_power(int requested_dbm) {
-  return power_levels[power_index(requested_dbm)].dbm;
+  return tx_power_at_most(requested_dbm).dbm;
 }
 
 enum {
@@ -43,6 +27,18 @@ static bool allowed(uint32_t carrier) {
   return furi_hal_region_is_frequency_allowed(carrier) &&
          furi_hal_region_is_frequency_allowed(carrier - RadioTxSidebandEdge) &&
          furi_hal_region_is_frequency_allowed(carrier + RadioTxSidebandEdge);
+}
+
+static bool power_allowed(uint32_t carrier, int dbm) {
+  const FuriHalRegionBand *band =
+      furi_hal_region_get_band(carrier - RadioTxSidebandEdge);
+  if (!band || dbm > band->power_limit)
+    return false;
+  band = furi_hal_region_get_band(carrier);
+  if (!band || dbm > band->power_limit)
+    return false;
+  band = furi_hal_region_get_band(carrier + RadioTxSidebandEdge);
+  return band && dbm <= band->power_limit;
 }
 
 bool bench_tx_allowed(uint8_t sf) {
@@ -77,16 +73,21 @@ const char *bench_send(TxWave *wave, uint8_t sf, int nominal_dbm,
   *complete = false;
   if (!bench_tx_allowed(sf))
     return "Region blocked";
+  TxPower power = tx_power_at_most(nominal_dbm);
+  if (!power_allowed(radio_tx_carrier(sf), power.dbm))
+    return "Region power limit";
   if (memmgr_heap_get_max_free_block() < DmaBytes + 64 ||
       memmgr_get_free_heap() < DmaBytes + ServiceReserve)
     return "Low TX DMA memory";
   furi_hal_subghz_load_custom_preset(ook);
-  const uint8_t pa[8] = {0, power_levels[power_index(nominal_dbm)].reg};
+  const uint8_t pa[8] = {0, power.reg};
   furi_hal_subghz_load_patable(pa);
   uint32_t actual =
       furi_hal_subghz_set_frequency_and_path(radio_tx_carrier(sf));
   if (!allowed(actual))
     return "Region blocked";
+  if (!power_allowed(actual, power.dbm))
+    return "Region power limit";
   if (!furi_hal_subghz_start_async_tx(next_pulse, wave))
     return "TX start failed";
   uint32_t start = furi_get_tick();

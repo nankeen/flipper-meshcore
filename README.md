@@ -8,6 +8,13 @@ A MeshCore companion for the Flipper Zero using its stock CC1101 radio, with USB
 
 **Only transmit in a shielded RF test environment**, under appropriate authorization. Do not connect an external antenna or transmit over the air in a normal environment. TX is off by default and you need to explicitly enable it on-device.
 
+The phone app can request nominal CC1101 power from −30 to +12 dBm; requests
+between supported PA levels round down. The device starts at its saved setting
+(or 0 dBm by default), and changing power turns TX off. These nominal values use
+TI's 868 MHz reference matching network: actual sideband power, EIRP and
+emissions are unmeasured. The firmware's region frequency and power limits
+still apply; they do not establish regulatory compliance.
+
 ## Installation
 
 1. Install [uFBT](https://github.com/flipperdevices/flipperzero-ufbt) and connect

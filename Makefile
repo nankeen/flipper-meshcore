@@ -17,11 +17,12 @@ export UFBT_HOME := $(abspath .ufbt)
 endif
 
 .PHONY: check firmware
-check: build/replay build/test_mesh build/test_identity build/tx_host build/test_engine build/test_stream
+check: build/replay build/test_mesh build/test_identity build/tx_host build/test_engine build/test_stream build/test_tx_power
 	$(PYTHON) tests/check.py $<
 	./build/test_mesh
 	./build/test_identity
 	./build/test_stream
+	./build/test_tx_power
 	./build/test_engine
 	$(PYTHON) tests/check_tx.py
 
@@ -37,6 +38,10 @@ build/test_mesh: tests/mesh_vectors.h app/discovery.h
 build/test_mesh build/test_identity: build/%: tests/%.c $(MESH) $(MESH_HEADERS)
 	mkdir -p build
 	$(CC) -std=c11 $(CFLAGS) $(filter %.c,$^) -o $@
+
+build/test_tx_power: tests/test_tx_power.c app/phy/tx_power.h
+	mkdir -p build
+	$(CC) -std=c11 $(CFLAGS) $< -o $@
 
 build/tx_host: tests/tx_host.c app/phy/tx.c app/phy/tx.h app/phy/profile.h $(MESH) $(MESH_HEADERS)
 	mkdir -p build
