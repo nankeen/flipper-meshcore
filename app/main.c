@@ -263,14 +263,16 @@ static const char *test_tx(App *app, ViewPort *view, RxSf sf,
   uint8_t packet[255];
   size_t len = mesh_channel_packet(packet, timestamp, "FZ: Test");
   TxWave *wave = NULL;
-  const char *result = bench_prepare(&wave, packet, len, sf);
+  Companion *usb = traffic_companion(app->traffic);
+  uint8_t cr = companion_cr(usb);
+  const char *result = bench_prepare(&wave, packet, len, sf, cr);
   if (result)
     return result;
   furi_mutex_acquire(app->lock, FuriWaitForever);
   snprintf(app->lines[0], 32, "Shielded bench only");
   uint32_t khz = radio_frequency(sf) / 1000u;
-  snprintf(app->lines[1], 32, "%lu.%03lu SF%u  Local",
-           (unsigned long)(khz / 1000), (unsigned long)(khz % 1000), sf);
+  snprintf(app->lines[1], 32, "%lu.%03lu SF%u CR4/%u",
+           (unsigned long)(khz / 1000), (unsigned long)(khz % 1000), sf, cr);
   snprintf(app->lines[2], 32, "#test: FZ: Test");
   snprintf(app->lines[3], 32, "Hold Right: send once");
   snprintf(app->lines[4], 32, "Back: cancel (20 s)");
@@ -278,7 +280,6 @@ static const char *test_tx(App *app, ViewPort *view, RxSf sf,
   view_port_update(view);
   result = "TX cancelled";
   uint32_t start = furi_get_tick(), limit = furi_ms_to_ticks(20000);
-  Companion *usb = traffic_companion(app->traffic);
   for (;;) {
     uint32_t elapsed = furi_get_tick() - start;
     InputEvent input;
@@ -288,11 +289,12 @@ static const char *test_tx(App *app, ViewPort *view, RxSf sf,
         input.key == InputKeyBack)
       break;
     if (input.key == InputKeyRight && input.type == InputTypeLong &&
-        sf == companion_band(usb) && companion_tx_enabled(usb)) {
+        sf == companion_band(usb) && cr == companion_cr(usb) &&
+        companion_tx_enabled(usb)) {
       bool complete;
       *last_tx = furi_get_tick();
       result = bench_send(wave, sf, BenchMinDbm, &complete);
-      traffic_tx(app->traffic, sf, NULL, result, complete);
+      traffic_tx(app->traffic, sf, cr, NULL, result, complete);
       break;
     }
   }
@@ -482,10 +484,12 @@ int32_t meshcore_companion_app(void *args) {
         TxWave *wave = NULL;
         bool complete = false;
         notice = "App TX cancelled";
-        if (request.size && sf == request.sf && companion_tx_enabled(usb)) {
+        if (request.size && sf == request.sf &&
+            request.cr == companion_cr(usb) && companion_tx_enabled(usb)) {
           subghz_devices_stop_async_rx(radio);
           subghz_devices_idle(radio);
-          notice = bench_prepare(&wave, request.bytes, request.size, sf);
+          notice =
+              bench_prepare(&wave, request.bytes, request.size, sf, request.cr);
           if (!notice) {
             notice = "TX disabled";
             if (companion_can_send(usb, &request)) {
@@ -496,7 +500,8 @@ int32_t meshcore_companion_app(void *args) {
           }
           listen(radio, &app, &rx, sf);
         }
-        traffic_tx(app.traffic, request.sf, &request, notice, complete);
+        traffic_tx(app.traffic, request.sf, request.cr, &request, notice,
+                   complete);
         notice_start = next_draw = furi_get_tick();
       }
     }

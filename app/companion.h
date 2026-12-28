@@ -11,7 +11,7 @@ typedef struct {
   uint32_t generation, tx_epoch, token;
   bool ble, app;
   int8_t tx_power;
-  uint8_t size, sf;
+  uint8_t size, sf, cr;
   uint8_t bytes[255];
 } RadioRequest;
 
@@ -29,6 +29,7 @@ void companion_tick(Companion *c);
 // The RF thread owns the toggle and checks it again immediately before TX.
 const char *companion_status(Companion *c);
 RxSf companion_band(const Companion *c);
+uint8_t companion_cr(const Companion *c);
 void companion_rx_busy(Companion *c, bool busy);
 bool companion_set_tx(Companion *c, bool enable);
 bool companion_tx_enabled(const Companion *c);

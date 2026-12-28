@@ -19,6 +19,7 @@ typedef struct {
   bool (*tx_enabled)(void *context);
   bool (*rx_busy)(void *context);
   uint8_t (*sf)(void *context); // Selected 62.5 kHz radio profile: 7 or 8.
+  uint8_t (*cr)(void *context); // LoRa coding-rate denominator: 5..8.
   bool (*channel)(void *context, unsigned slot, uint8_t *hash, uint8_t key[16]);
   void (*group)(void *context, unsigned slot, uint32_t timestamp, uint8_t path,
                 const uint8_t *text, size_t len);

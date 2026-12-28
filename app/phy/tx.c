@@ -9,7 +9,7 @@ enum {
     Down = Preamble + 2, // after the two private sync symbols
     HeaderNibbles = 5,
     CrcNibbles = 4,
-    FecSymbols = 8, // CR4/8
+    HeaderSymbols = 8, // explicit header always uses CR4/8
     Turn = 819200,
     Base = Turn / 50, // 10 kHz at 500 ksample/s
     Slot = Turn / (2 * TxPhases),
@@ -45,20 +45,26 @@ static void make_runs(TxWave* wave) {
         runs[run_count - TxPhases + i] += wave->symbol_ticks - previous[i];
 }
 
-static uint8_t hamming(uint8_t n) {
+static uint8_t hamming(uint8_t n, unsigned cr) {
     unsigned a = n & 1, b = (n >> 1) & 1, c = (n >> 2) & 1, d = n >> 3;
+    if(cr == 5) return n | ((a ^ b ^ c ^ d) << 4);
     return n | ((a ^ b ^ c) << 4) | ((b ^ c ^ d) << 5) | ((a ^ b ^ d) << 6) |
            ((a ^ c ^ d) << 7);
 }
 
 static void block(
-    uint8_t* shifts, const uint8_t* nibbles, unsigned rows, unsigned stride, unsigned mask) {
+    uint8_t* shifts,
+    const uint8_t* nibbles,
+    unsigned rows,
+    unsigned stride,
+    unsigned mask,
+    unsigned cr) {
     uint8_t words[8];
     for(unsigned i = 0; i < rows; ++i)
-        words[i] = hamming(nibbles[i]);
+        words[i] = hamming(nibbles[i], cr);
 
     // Diagonal interleave, inverse Gray mapping, then LoRa's one-bin offset.
-    for(unsigned i = 0; i < FecSymbols; ++i) {
+    for(unsigned i = 0; i < cr; ++i) {
         unsigned value = 0;
         for(unsigned j = 0; j < rows; ++j)
             value |= ((words[(i + j) % rows] >> i) & 1U) << j;
@@ -69,19 +75,24 @@ static void block(
     }
 }
 
-bool tx_prepare(TxWave* wave, const uint8_t* packet, size_t len, uint8_t sf) {
-    if(!wave || !packet || !len || len > 255 || (sf != 7 && sf != 8)) return false;
+bool tx_prepare(TxWave* wave, const uint8_t* packet, size_t len, uint8_t sf, uint8_t cr) {
+    if(!wave || !packet || !len || len > 255 || (sf != 7 && sf != 8) || cr < 5 || cr > 8)
+        return false;
 
-    // Explicit header checksum columns for length bits 0..7; CR4/8 + CRC
-    // contributes 0x0e. Use the run buffer as scratch until FEC is done.
+    // Explicit header checksum columns for length and coding/CRC bits.
+    // Use the run buffer as scratch until FEC is done.
     static const uint8_t columns[] = {6, 9, 10, 12, 17, 18, 20, 24};
-    uint8_t check = 0x0e;
+    static const uint8_t coding_columns[] = {11, 7, 3, 5};
+    const uint8_t coding = 2 * (cr - 4) + 1; // payload CR and CRC enabled
+    uint8_t check = 0;
     for(unsigned i = 0; i < 8; ++i)
         if(len & (1U << i)) check ^= columns[i];
+    for(unsigned i = 0; i < 4; ++i)
+        if(coding & (1U << i)) check ^= coding_columns[i];
     uint8_t* nibbles = wave->runs;
     nibbles[0] = len >> 4;
     nibbles[1] = len & 15;
-    nibbles[2] = 9;
+    nibbles[2] = coding;
     nibbles[3] = check >> 4;
     nibbles[4] = check & 15;
     uint8_t white = 0xff;
@@ -116,15 +127,21 @@ bool tx_prepare(TxWave* wave, const uint8_t* packet, size_t len, uint8_t sf) {
     wave->shifts[Preamble + 1] = 16;
     wave->shifts[Down] = 0;
     uint8_t* shifts = wave->shifts + Down + 1;
-    block(shifts, nibbles, header_rows, 4, chips - 1);
+    block(shifts, nibbles, header_rows, 4, chips - 1, HeaderSymbols);
     for(unsigned i = 0; i < blocks; ++i)
-        block(shifts + (1 + i) * FecSymbols, nibbles + header_rows + i * sf, sf, 1, chips - 1);
+        block(
+            shifts + HeaderSymbols + i * cr,
+            nibbles + header_rows + i * sf,
+            sf,
+            1,
+            chips - 1,
+            cr);
 
     wave->symbol_ticks = chips * SamplesPerChip;
     wave->sweep = Turn / (SamplesPerChip * 2 * wave->symbol_ticks);
     wave->run_count = (TxHalfCycles * TxPhases) >> (8 - sf);
     make_runs(wave);
-    wave->count = Down + 1 + FecSymbols * (1 + blocks);
+    wave->count = Down + 1 + HeaderSymbols + cr * blocks;
     wave->symbol = wave->edge = 0;
     wave->remaining = wave->symbol_ticks;
     wave->high = true;

@@ -20,7 +20,7 @@ typedef struct {
     bool high;
 } TxWave;
 
-// Prepare one 1..255 byte MeshCore narrow frame at SF7 or SF8 and rewind its iterator.
-bool tx_prepare(TxWave* wave, const uint8_t* packet, size_t len, uint8_t sf);
+// Prepare one 1..255 byte MeshCore narrow frame at SF7 or SF8, CR4/5..CR4/8.
+bool tx_prepare(TxWave* wave, const uint8_t* packet, size_t len, uint8_t sf, uint8_t cr);
 // Next high/low run in microseconds, or zero at end. No encoding during playback.
 uint32_t tx_next(TxWave* wave, bool* level);

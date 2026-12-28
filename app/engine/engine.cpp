@@ -164,7 +164,8 @@ struct Bridge : mesh::Radio {
     return n;
   }
   uint32_t getEstAirtimeFor(int len) override {
-    return (radio_airtime_us(p.io.sf(p.ctx), len) + 999u) / 1000u;
+    return (radio_airtime_us(p.io.sf(p.ctx), p.io.cr(p.ctx), len) + 999u) /
+           1000u;
   }
   float packetScore(float, int) override { return 1.0f; } // No SNR estimator.
   bool startSendRaw(const uint8_t *data, int len) override {

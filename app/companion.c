@@ -63,7 +63,7 @@ struct Companion {
   uint8_t
       location[8]; // Signed little-endian microdegrees; sharing defaults off.
   uint8_t manual_contacts, share_location;
-  atomic_uint offset, status, sf, tx_epoch, live_token;
+  atomic_uint offset, status, sf, cr, tx_epoch, live_token;
   uint32_t token_counter;
   atomic_bool tx_enabled, rx_busy;
   Engine *engine;
@@ -640,6 +640,7 @@ static bool engine_enabled(void *context) {
 }
 
 static uint8_t engine_sf(void *context) { return companion_band(context); }
+static uint8_t engine_cr(void *context) { return companion_cr(context); }
 
 static bool engine_send(void *context, const uint8_t *bytes, size_t len,
                         bool app) {
@@ -650,6 +651,7 @@ static bool engine_send(void *context, const uint8_t *bytes, size_t len,
                     .tx_power = c->tx_power,
                     .size = len,
                     .sf = companion_band(c),
+                    .cr = companion_cr(c),
                     .tx_epoch = app ? c->pending_epoch : c->tx_epoch};
   if (app) {
     r.ble = c->pending_ble;
@@ -730,6 +732,7 @@ static const EngineHooks engine_hooks = {
     .tx_enabled = engine_enabled,
     .rx_busy = engine_rx_busy,
     .sf = engine_sf,
+    .cr = engine_cr,
     .channel = engine_channel,
     .group = engine_group_recv,
     .peer = engine_peer,
@@ -844,7 +847,7 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
     put32(buf + 48, radio_frequency(sf) / 1000u);
     put32(buf + 52, 62500);
     buf[56] = sf;
-    buf[57] = 8;
+    buf[57] = c->cr;
     size_t n = strlen(c->name);
     memcpy(buf + 58, c->name, n);
     reply(c, buf, 58 + n);
@@ -936,18 +939,21 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
     return;
   case 11: { // Tune to a supported CC1101 capture profile, never arbitrary RF.
     if ((len != 11 && len != 12) || (len == 12 && cmd[11]) ||
-        get32(cmd + 5) != 62500 || cmd[10] != 8)
+        get32(cmd + 5) != 62500 || cmd[10] < 5 || cmd[10] > 8)
       break;
     uint32_t freq = get32(cmd + 1);
     uint8_t sf = cmd[9];
     uint32_t profile = radio_frequency(sf);
     if (!profile || freq != profile / 1000u)
       break;
-    if (!saved_struct_save(TRAFFIC_DIR "/radio.bin", &sf, sizeof(sf), 0x52, 1))
+    uint8_t profile_data[] = {sf, cmd[10]};
+    if (!saved_struct_save(TRAFFIC_DIR "/radio-v2.bin", profile_data,
+                           sizeof(profile_data), 0x52, 2))
       return status(c, FileError);
-    if (sf != c->sf) {
+    if (sf != c->sf || cmd[10] != c->cr) {
       companion_set_tx(c, false);
       c->sf = sf;
+      c->cr = cmd[10];
     }
     return status(c, 0);
   }
@@ -1116,6 +1122,7 @@ Companion *companion_alloc(int32_t utc_offset) {
   memset(c, 0, sizeof(*c));
   c->offset = utc_offset;
   c->sf = RxSf8;
+  c->cr = 8;
   c->tx_power = BenchMinDbm;
   c->ble = ble_alloc();
   c->outbound = furi_message_queue_alloc(1, sizeof(RadioRequest));
@@ -1159,9 +1166,19 @@ void companion_start(Companion *c, Storage *storage, FuriEventFlag *events) {
     c->manual_contacts = prefs[0];
     c->share_location = prefs[1];
   }
-  if (saved_struct_load(TRAFFIC_DIR "/radio.bin", &sf, sizeof(sf), 0x52, 1) &&
-      radio_frequency(sf))
+  uint8_t radio[2];
+  if (saved_struct_load(TRAFFIC_DIR "/radio-v2.bin", radio, sizeof(radio), 0x52,
+                        2) &&
+      radio_frequency(radio[0]) && radio[1] >= 5 && radio[1] <= 8) {
+    c->sf = radio[0];
+    c->cr = radio[1];
+  } else if (storage_common_stat(storage, TRAFFIC_DIR "/radio-v2.bin", NULL) ==
+                 FSE_NOT_EXIST &&
+             saved_struct_load(TRAFFIC_DIR "/radio.bin", &sf, sizeof(sf), 0x52,
+                               1) &&
+             radio_frequency(sf)) {
     c->sf = sf;
+  }
   for (unsigned i = 0; i < MaxChannels; ++i) {
     uint8_t record[48];
     if (load_channel(c, i, record))
@@ -1220,6 +1237,7 @@ const char *companion_status(Companion *c) {
   return labels[c->status];
 }
 RxSf companion_band(const Companion *c) { return c->sf; }
+uint8_t companion_cr(const Companion *c) { return c->cr; }
 void companion_rx_busy(Companion *c, bool busy) { c->rx_busy = busy; }
 bool companion_tx_enabled(const Companion *c) { return c->tx_enabled; }
 bool companion_set_tx(Companion *c, bool enable) {
@@ -1232,7 +1250,7 @@ bool companion_set_tx(Companion *c, bool enable) {
 }
 bool companion_can_send(const Companion *c, const RadioRequest *r) {
   return companion_tx_enabled(c) && r->tx_epoch == c->tx_epoch &&
-         r->sf == companion_band(c) &&
+         r->sf == companion_band(c) && r->cr == companion_cr(c) &&
          (!r->token || r->token == c->live_token) &&
          (!r->app ||
           (attached(c, r->ble) && r->generation == session(c, r->ble)));

@@ -69,9 +69,9 @@ static bool append(File *file, const Frame *frame, const MeshPacket *packet) {
   int n;
   unsigned long frequency = radio_frequency(frame->sf);
   if (frame->tx_result) {
-    n = snprintf(line, sizeof(line), "%lu TX %lu SF%u CR4/8 local %s%s | %s\n",
+    n = snprintf(line, sizeof(line), "%lu TX %lu SF%u CR4/%u local %s%s | %s\n",
                  (unsigned long)frame->timestamp, frequency, frame->sf,
-                 frame->app_tx ? (frame->ble ? "BLE " : "USB ") : "",
+                 frame->cr, frame->app_tx ? (frame->ble ? "BLE " : "USB ") : "",
                  frame->token ? "mesh packet" : "#test FZ: Test",
                  frame->tx_result);
   } else {
@@ -223,10 +223,11 @@ bool traffic_receive(Traffic *t, const RxStream *rx, int rssi) {
   return enqueue(t, &frame, 0);
 }
 
-void traffic_tx(Traffic *t, RxSf sf, const RadioRequest *request,
+void traffic_tx(Traffic *t, RxSf sf, uint8_t cr, const RadioRequest *request,
                 const char *result, bool complete) {
   Frame frame = {.timestamp = traffic_time(t),
                  .sf = sf,
+                 .cr = cr,
                  .tx_result = result,
                  .token = request ? request->token : 0,
                  .app_tx = request != NULL && request->app,

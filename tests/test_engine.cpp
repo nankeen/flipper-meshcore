@@ -17,7 +17,7 @@ struct Endpoint {
   unsigned delivered, groups, completed, failed, acks;
   uint32_t ack, group_timestamp;
   bool on, reject_send;
-  uint8_t sf, path_len = EnginePathUnknown;
+  uint8_t sf, cr, path_len = EnginePathUnknown;
   uint8_t path[EnginePathBytes];
 };
 
@@ -41,6 +41,7 @@ static bool busy(void *) { return false; }
 static uint8_t spreading_factor(void *p) {
   return static_cast<Endpoint *>(p)->sf;
 }
+static uint8_t coding_rate(void *p) { return static_cast<Endpoint *>(p)->cr; }
 static bool channel(void *, unsigned slot, uint8_t *hash, uint8_t key[16]) {
   if (slot != 3)
     return false;
@@ -100,10 +101,10 @@ static void sent(void *p, bool ok) {
     ++e.failed;
 }
 static const EngineHooks hooks = {
-    ms,         utc,     random_bytes, send,
-    finished,   enabled, busy,         spreading_factor,
-    channel,    group,   peer,         load_path,
-    learn_path, message, ack,          sent,
+    ms,      utc,  random_bytes,     send,        finished,
+    enabled, busy, spreading_factor, coding_rate, channel,
+    group,   peer, load_path,        learn_path,  message,
+    ack,     sent,
 };
 
 static void move(Endpoint &from, Endpoint &to) {
@@ -113,9 +114,10 @@ static void move(Endpoint &from, Endpoint &to) {
   from.size = 0;
 }
 
-static void roundtrip(uint8_t sf) {
+static void roundtrip(uint8_t sf, uint8_t cr) {
   Endpoint a{}, b{};
   a.sf = b.sf = sf;
+  a.cr = b.cr = cr;
   b.group_timestamp = 1700000000;
   a.group_timestamp = b.group_timestamp + 1;
   uint8_t sa[32] = {1}, sb[32] = {2};
@@ -227,6 +229,7 @@ static void roundtrip(uint8_t sf) {
   // A radio handoff failure releases the packet and allows a later request.
   Endpoint c{};
   c.sf = sf;
+  c.cr = cr;
   c.on = true;
   c.reject_send = true;
   c.engine = engine_alloc(sa, &hooks, &c);
@@ -247,8 +250,9 @@ static void roundtrip(uint8_t sf) {
 }
 
 int main() {
-  roundtrip(7);
-  roundtrip(8);
+  for (uint8_t sf = 7; sf <= 8; ++sf)
+    for (uint8_t cr = 5; cr <= 8; ++cr)
+      roundtrip(sf, cr);
   puts("Engine SF7/SF8: TX toggle, stock-radio bridge, flood DM, path return, "
        "routed DM, ACK, group and signed advert passed");
 }

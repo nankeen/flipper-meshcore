@@ -47,14 +47,14 @@ bool bench_tx_allowed(uint8_t sf) {
 }
 
 const char *bench_prepare(TxWave **wave, const uint8_t *packet, size_t len,
-                          uint8_t sf) {
+                          uint8_t sf, uint8_t cr) {
   if (!bench_tx_allowed(sf))
     return "Region blocked";
   if (memmgr_heap_get_max_free_block() < sizeof(TxWave) + 64 ||
       memmgr_get_free_heap() < sizeof(TxWave) + DmaBytes + ServiceReserve)
     return "Low TX memory";
   TxWave *prepared = malloc(sizeof(*prepared));
-  if (!tx_prepare(prepared, packet, len, sf)) {
+  if (!tx_prepare(prepared, packet, len, sf, cr)) {
     free(prepared);
     return "Waveform failed";
   }

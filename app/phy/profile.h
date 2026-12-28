@@ -14,8 +14,8 @@ static inline uint32_t radio_tx_carrier(uint8_t sf) {
   return center ? center - 41250u : 0;
 }
 
-static inline uint32_t radio_airtime_us(uint8_t sf, unsigned len) {
-  // 32 preamble, 2 sync, 2.25 downchirps, 8 header symbols, then CR4/8 blocks.
+static inline uint32_t radio_airtime_us(uint8_t sf, uint8_t cr, unsigned len) {
+  // 32 preamble, 2 sync, 2.25 downchirps, 8 header symbols, then CR4/cr blocks.
   uint32_t symbol = 16u << sf; // 62.5 kHz, SF7 or SF8.
-  return (44u + 8u * ((2u * len + 10u) / sf)) * symbol + symbol / 4u;
+  return (44u + cr * ((2u * len + 10u) / sf)) * symbol + symbol / 4u;
 }

@@ -42,10 +42,10 @@ app entry.
 ## Current scope
 
 - MeshCore companion over USB-C serial and BLE Nordic UART Service.
-- RX and experimental TX support 869.618 MHz, 62.5 kHz, CR4/8 with SF7 or
-  SF8 (default). Select the spreading factor in the connected MeshCore app's
-  radio settings. Changing it turns TX off; the Flipper's region settings
-  still apply.
+- RX and experimental TX support 869.618 MHz, 62.5 kHz, CR4/5 through CR4/8
+  with SF7 or SF8. Select the coding rate and spreading factor in the connected
+  MeshCore app's radio settings. Changing either turns TX off; the Flipper's
+  region settings still apply.
 - 40 channel slots, including `Public` (slot 0) and `#test` (slot 1).
 - 100-contact file-backed index stored on SD. Unsolicited new-contact discovery
   is limited to eight adverts per minute; known-contact updates and manual imports
