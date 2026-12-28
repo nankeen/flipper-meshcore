@@ -54,8 +54,8 @@
 
 // Ed25519 selection from https://github.com/LoupVaillant/Monocypher
 // tag 4.0.2, src/monocypher.c and src/optional/monocypher-ed25519.{c,h}.
-// Local changes: seed-based key and advert APIs, strict verification policy
-// in crypto_eddsa_check_equation, and wiping the intermediate hash.
+// Local changes: seed-based sign and exchange APIs, strict prime-order peer
+// validation, and wiping the intermediate hash.
 #include "ed25519.h"
 #include "identity.h"
 
@@ -1468,42 +1468,108 @@ static void double_scalar(u8 out[32], ge minus_A, const u8 h[32],
   ge_tobytes(out, sum);
 }
 
-// MeshCore adverts are self-signed by an untrusted key. Require a canonical,
-// non-identity prime-order public key and use the uncofactored RFC 8032
-// verification equation, not Monocypher's default cofactored equation.
+static const u8 encoded_identity[32] = {1};
+
+static int decode_strict_peer(ge *minus_A, const u8 public_key[32]) {
+  static const u8 zero[32] = {0};
+  if (ge_frombytes_neg_vartime(minus_A, public_key))
+    return -1;
+
+  // X = 0 encodes an order-1 or order-2 point, so reject either sign.
+  u8 check[32], order[32];
+  fe_tobytes(check, minus_A->Y);
+  check[31] |= public_key[31] & 0x80;
+  if (crypto_verify32(check, public_key) || fe_isequal(minus_A->X, (fe){0}))
+    return -1;
+  store32_le_buf(order, L, 8);
+  double_scalar(check, *minus_A, order, zero);
+  return crypto_verify32(check, encoded_identity);
+}
+
+// Use the uncofactored RFC 8032 equation with a canonical prime-order key.
 static int crypto_eddsa_check_equation(const u8 signature[64],
                                        const u8 public_key[32],
                                        const u8 h[32]) {
-  static const u8 identity[32] = {1};
-  static const u8 zero[32] = {0};
   ge minus_A;
   u32 s32[8];
   const u8 *s = signature + 32;
   load32_le_buf(s32, s, 8);
-  if (is_above_l(s32) || !crypto_verify32(signature, identity) ||
-      ge_frombytes_neg_vartime(&minus_A, public_key)) {
+  if (is_above_l(s32) || !crypto_verify32(signature, encoded_identity) ||
+      decode_strict_peer(&minus_A, public_key))
     return -1;
-  }
-
-  // Y is affine after decoding. X = 0 would encode an order-1 or
-  // order-2 point (and permits an ambiguous sign), so reject both.
-  u8 check[32];
-  fe_tobytes(check, minus_A.Y);
-  check[31] |= public_key[31] & 0x80;
-  if (crypto_verify32(check, public_key) || fe_isequal(minus_A.X, (fe){0})) {
-    return -1;
-  }
-  u8 order[32];
-  store32_le_buf(order, L, 8);
-  double_scalar(check, minus_A, order, zero);
-  if (crypto_verify32(check, identity)) {
-    return -1;
-  }
 
   // R must exactly match the canonical encoding of [s]B - [h]A.
   // Since A and B have order L, this also checks R's subgroup.
+  u8 check[32];
   double_scalar(check, minus_A, h, s);
   return crypto_verify32(check, signature);
+}
+
+// Montgomery ladder from Monocypher 4.0.2's scalarmult (SUPERCOP ref10).
+// Input is the Montgomery u field element, already converted from Edwards.
+static void exchange_ladder(u8 out[32], const u8 scalar[32], const fe x1) {
+  fe x2, z2, x3, z3, t0, t1;
+  fe_1(x2);
+  fe_0(z2);
+  fe_copy(x3, x1);
+  fe_1(z3);
+  int swap = 0;
+  for (int pos = 254; pos >= 0; --pos) {
+    int b = scalar_bit(scalar, pos);
+    swap ^= b;
+    fe_cswap(x2, x3, swap);
+    fe_cswap(z2, z3, swap);
+    swap = b;
+    fe_sub(t0, x3, z3);
+    fe_sub(t1, x2, z2);
+    fe_add(x2, x2, z2);
+    fe_add(z2, x3, z3);
+    fe_mul(z3, t0, x2);
+    fe_mul(z2, z2, t1);
+    fe_sq(t0, t1);
+    fe_sq(t1, x2);
+    fe_add(x3, z3, z2);
+    fe_sub(z2, z3, z2);
+    fe_mul(x2, t1, t0);
+    fe_sub(t1, t1, t0);
+    fe_sq(z2, z2);
+    fe_mul_small(z3, t1, 121666);
+    fe_sq(x3, x3);
+    fe_add(t0, t0, z3);
+    fe_mul(z3, x1, z2);
+    fe_mul(z2, t1, t0);
+  }
+  fe_cswap(x2, x3, swap);
+  fe_cswap(z2, z3, swap);
+  fe_invert(z2, z2);
+  fe_mul(x2, x2, z2);
+  fe_tobytes(out, x2);
+  WIPE_BUFFER(x2);
+  WIPE_BUFFER(z2);
+  WIPE_BUFFER(x3);
+  WIPE_BUFFER(z3);
+  WIPE_BUFFER(t0);
+  WIPE_BUFFER(t1);
+}
+
+int mesh_ed25519_exchange(u8 shared_secret[32], const u8 expanded[64],
+                          const u8 public_key[32]) {
+  static const u8 zero[32] = {0};
+  ge peer;
+  if (decode_strict_peer(&peer, public_key)) {
+    ZERO(shared_secret, 32);
+    return -1;
+  }
+
+  // Monocypher crypto_eddsa_to_x25519: u = (1 + y) / (1 - y).
+  fe one, u, denominator;
+  fe_1(one);
+  fe_add(u, one, peer.Y);
+  fe_sub(denominator, one, peer.Y);
+  fe_invert(denominator, denominator);
+  fe_mul(u, u, denominator);
+  exchange_ladder(shared_secret, expanded, u);
+  return crypto_verify32(shared_secret, zero) ? 0 : -1;
 }
 
 // Constant-time signed comb for secret scalars. The sliding window used
@@ -1961,26 +2027,40 @@ static void expand_seed(u8 a[64], const u8 seed[32]) {
   a[31] |= 64;
 }
 
-void mesh_identity_key(u8 key[32], const u8 seed[32]) {
-  u8 a[64];
-  expand_seed(a, seed);
-  crypto_eddsa_scalarbase(key, a);
-  WIPE_BUFFER(a);
+void mesh_ed25519_expand(u8 expanded[64], u8 public_key[32], const u8 seed[32]) {
+  expand_seed(expanded, seed);
+  crypto_eddsa_scalarbase(public_key, expanded);
 }
 
-// Pure Ed25519 with the signed message split around the on-air signature.
-// The public key is the first 32 bytes of that message, so it is also
-// bound into the deterministic nonce, not just the challenge.
+void mesh_identity_key(u8 key[32], const u8 seed[32]) {
+  u8 expanded[64];
+  mesh_ed25519_expand(expanded, key, seed);
+  WIPE_BUFFER(expanded);
+}
+
+static void sign_parts(u8 signature[64], const u8 expanded[64],
+                       const u8 public_key[32], const u8 *first, size_t first_len,
+                       const u8 *second, size_t second_len) {
+  u8 r[32], h[32];
+  hash_reduce(r, expanded + 32, 32, first, first_len, second, second_len, 0, 0);
+  crypto_eddsa_scalarbase(signature, r);
+  hash_reduce(h, signature, 32, public_key, 32, first, first_len, second, second_len);
+  crypto_eddsa_mul_add(signature + 32, h, expanded, r);
+  WIPE_BUFFER(r);
+}
+
+void mesh_ed25519_sign(u8 signature[64], const u8 expanded[64],
+                       const u8 public_key[32], const u8 *msg, size_t msg_size) {
+  sign_parts(signature, expanded, public_key, msg, msg_size, 0, 0);
+}
+
+// Pure Ed25519 with the message split around the on-air signature.
 void mesh_ed25519_sign_advert(u8 signature[64], const u8 seed[32],
                               const u8 prefix[36], const u8 *app, size_t size) {
-  u8 a[64], r[32], h[32];
-  expand_seed(a, seed);
-  hash_reduce(r, a + 32, 32, prefix, 36, app, size, 0, 0);
-  crypto_eddsa_scalarbase(signature, r);
-  hash_reduce(h, signature, 32, prefix, 32, prefix, 36, app, size);
-  crypto_eddsa_mul_add(signature + 32, h, a, r);
-  WIPE_BUFFER(a);
-  WIPE_BUFFER(r);
+  u8 expanded[64];
+  expand_seed(expanded, seed);
+  sign_parts(signature, expanded, prefix, prefix, 36, app, size);
+  WIPE_BUFFER(expanded);
 }
 
 int mesh_ed25519_check(const u8 signature[64], const u8 public_key[32],

@@ -1,8 +1,13 @@
 CC ?= cc
 CFLAGS ?= -O2 -Wall -Wextra -Werror -pedantic
+CXX ?= c++
+CXXFLAGS ?= -O2 -Wall -Wextra -Werror -Wno-unused-parameter
 PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 MESH := $(wildcard app/mesh/*.c)
 MESH_HEADERS := $(wildcard app/mesh/*.h)
+ENGINE := $(wildcard app/engine/*.cpp app/engine/vendor/*.cpp)
+ENGINE_HEADERS := $(wildcard app/engine/*.h app/engine/vendor/*.h)
+ENGINE_C := $(MESH:app/mesh/%.c=build/engine-%.o)
 UFBT ?= ufbt
 ifneq ($(wildcard .venv/bin/ufbt),)
 UFBT := $(abspath .venv/bin/ufbt)
@@ -12,11 +17,20 @@ export UFBT_HOME := $(abspath .ufbt)
 endif
 
 .PHONY: check firmware
-check: build/replay build/test_mesh build/test_identity build/tx_host
+check: build/replay build/test_mesh build/test_identity build/tx_host build/test_engine
 	$(PYTHON) tests/check.py $<
 	./build/test_mesh
 	./build/test_identity
+	./build/test_engine
 	$(PYTHON) tests/check_tx.py
+
+build/engine-%.o: app/mesh/%.c $(MESH_HEADERS)
+	mkdir -p build
+	$(CC) -std=c11 $(CFLAGS) -c $< -o $@
+
+build/test_engine: tests/test_engine.cpp $(ENGINE) $(ENGINE_HEADERS) $(ENGINE_C)
+	mkdir -p build
+	$(CXX) -std=c++17 $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@
 
 build/test_mesh: tests/mesh_vectors.h
 build/test_mesh build/test_identity: build/%: tests/%.c $(MESH) $(MESH_HEADERS)

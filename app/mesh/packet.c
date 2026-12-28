@@ -3,7 +3,6 @@
 // and BaseChatMesh. See also Paul Timmins' Flipper-LoRa-Detect (MIT, 2026),
 // tools/meshcore_advert.py, rx/app/payload.c and app/mc_public.c.
 #include "packet.h"
-#include "channel.h"
 #include "ed25519.h"
 #include <string.h>
 
@@ -107,26 +106,33 @@ static void advert(MeshPacket *out, const uint8_t *body, size_t len) {
   out->label = "Advert OK";
 }
 
-static void group_text(MeshPacket *out, const uint8_t *body, size_t len) {
+static void group_text(MeshPacket *out, const uint8_t *body, size_t len,
+                       const MeshChannel *channels, size_t count) {
   uint8_t plain[MeshMaxCiphertext];
   out->label = "Group";
-  if (!mesh_channel_open(plain, body, len) || (plain[4] >> 2) != 0)
-    return;
-  // The two low flag bits are the attempt number. The remaining bytes
-  // after timestamp and flags are the complete, zero-padded chat line.
-  size_t end = len - 3;
-  while (end > 5 && !plain[end - 1])
-    --end;
-  if (end == 5 || !display_text(out->text, plain + 5, end - 5)) {
-    out->text[0] = '\0';
+  for (size_t i = 0; i < count && i <= UINT8_MAX; ++i) {
+    if (!mesh_channel_open(plain, body, len, &channels[i]) ||
+        (plain[4] >> 2) != 0)
+      continue;
+    // The two low flag bits are the attempt number. The remaining bytes
+    // after timestamp and flags are the complete, zero-padded chat line.
+    size_t end = len - 3;
+    while (end > 5 && !plain[end - 1])
+      --end;
+    if (end == 5 || !display_text(out->text, plain + 5, end - 5)) {
+      out->text[0] = '\0';
+      continue;
+    }
+    out->timestamp = le32(plain);
+    out->channel = (uint8_t)i;
+    out->channel_mac = true;
+    out->label = "Group MAC";
     return;
   }
-  out->timestamp = le32(plain);
-  out->channel_mac = true;
-  out->label = "#test MAC";
 }
 
-void mesh_parse(MeshPacket *out, const uint8_t *data, size_t len) {
+void mesh_parse_channels(MeshPacket *out, const uint8_t *data, size_t len,
+                         const MeshChannel *channels, size_t count) {
   *out = (MeshPacket){.label = "Invalid"};
   if (!data || len < 2 || len > 255 || data[0] >> 6)
     return;
@@ -172,7 +178,7 @@ void mesh_parse(MeshPacket *out, const uint8_t *data, size_t len) {
     break;
   case 5:
     if (n >= 19 && (n - 3) % 16 == 0)
-      group_text(out, body, n);
+      group_text(out, body, n, channels, count);
     break;
   case 6:
     if (n >= 19 && (n - 3) % 16 == 0)
@@ -204,4 +210,10 @@ void mesh_parse(MeshPacket *out, const uint8_t *data, size_t len) {
     out->label = "Unknown";
     break;
   }
+}
+
+void mesh_parse(MeshPacket *out, const uint8_t *data, size_t len) {
+  mesh_parse_channels(out, data, len, &mesh_test_channel, 1);
+  if (out->channel_mac)
+    out->label = "#test MAC";
 }

@@ -4,8 +4,8 @@ App(
     apptype=FlipperAppType.EXTERNAL,
     entry_point="meshcore_rx_app",
     requires=["gui"],
-    stack_size=6144,
-    fap_version="0.4.0",
+    stack_size=4096,
+    fap_version="0.6.0",
     fap_category="Sub-GHz",
-    fap_description="MeshCore USB + BLE companion, verified adverts and #test chat",
+    fap_description="MeshCore USB + BLE companion, verified adverts and channel chat",
 )

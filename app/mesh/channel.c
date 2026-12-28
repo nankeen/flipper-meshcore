@@ -3,16 +3,22 @@
 // Flipper-LoRa-Detect (app/mc_public.c and rx/app/protocol.c), MIT, 2026.
 // Hashtag channels are public: anyone can derive the key from the name.
 #include "channel.h"
+#include "crypto_port.h"
 #include "packet.h"
 #include <string.h>
 
-// MeshCore companion protocol: PSK = SHA-256("#test")[:16], ID =
-// SHA-256(PSK)[0].
-enum { ChannelHash = 0xd9 };
-static const uint8_t channel_key[16] = {0x9c, 0xd8, 0xfc, 0xf2, 0x2a, 0x47,
-                                        0x33, 0x3b, 0x59, 0x1d, 0x96, 0xa2,
-                                        0xb8, 0x48, 0xb7, 0x3f};
-const uint8_t *mesh_channel_key(void) { return channel_key; }
+// MeshCore Public channel: known PSK, wire hash = SHA-256(PSK)[0].
+const MeshChannel mesh_public_channel = {
+    .key = {0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a, 0xc9, 0xe5, 0xed,
+            0xba, 0xa1, 0x15, 0xcd, 0x72},
+    .hash = 0x11,
+};
+// Hashtag PSK = SHA-256("#test")[:16], wire hash = SHA-256(PSK)[0].
+const MeshChannel mesh_test_channel = {
+    .key = {0x9c, 0xd8, 0xfc, 0xf2, 0x2a, 0x47, 0x33, 0x3b, 0x59, 0x1d, 0x96,
+            0xa2, 0xb8, 0x48, 0xb7, 0x3f},
+    .hash = 0xd9,
+};
 static const uint32_t k256[64] = {
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
     0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
@@ -28,55 +34,96 @@ static const uint32_t k256[64] = {
 static uint32_t rotr(uint32_t v, unsigned n) {
   return (v >> n) | (v << (32 - n));
 }
-static void sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
+static void sha256_block(uint32_t h[8], const uint8_t block[64]) {
+  uint32_t w[64];
+  for (unsigned i = 0; i < 16; ++i) {
+    const uint8_t *p = block + 4 * i;
+    w[i] = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 |
+           p[3];
+  }
+  for (unsigned i = 16; i < 64; ++i) {
+    uint32_t a = w[i - 15], b = w[i - 2];
+    w[i] = w[i - 16] + (rotr(a, 7) ^ rotr(a, 18) ^ (a >> 3)) + w[i - 7] +
+           (rotr(b, 17) ^ rotr(b, 19) ^ (b >> 10));
+  }
+  uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6],
+           hh = h[7];
+  for (unsigned i = 0; i < 64; ++i) {
+    uint32_t t1 = hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) +
+                  ((e & f) ^ (~e & g)) + k256[i] + w[i];
+    uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) +
+                  ((a & b) ^ (a & c) ^ (b & c));
+    hh = g;
+    g = f;
+    f = e;
+    e = d + t1;
+    d = c;
+    c = b;
+    b = a;
+    a = t1 + t2;
+  }
+  h[0] += a;
+  h[1] += b;
+  h[2] += c;
+  h[3] += d;
+  h[4] += e;
+  h[5] += f;
+  h[6] += g;
+  h[7] += hh;
+}
+
+void mesh_crypto_sha256_parts(uint8_t out[32], const uint8_t *first,
+                              size_t first_len, const uint8_t *second,
+                              size_t second_len) {
   uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
                    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-  size_t padded = (len + 9 + 63) & ~(size_t)63;
-  for (size_t off = 0; off < padded; off += 64) {
-    uint32_t w[64];
-    for (unsigned i = 0; i < 16; ++i) {
-      uint32_t v = 0;
-      for (unsigned j = 0; j < 4; ++j) {
-        size_t pos = off + 4 * i + j;
-        uint8_t b = pos < len ? data[pos] : pos == len ? 0x80 : 0;
-        if (pos >= padded - 8)
-          b = (uint8_t)(((uint64_t)len * 8) >> ((padded - 1 - pos) * 8));
-        v = (v << 8) | b;
-      }
-      w[i] = v;
-    }
-    for (unsigned i = 16; i < 64; ++i) {
-      uint32_t a = w[i - 15], b = w[i - 2];
-      w[i] = w[i - 16] + (rotr(a, 7) ^ rotr(a, 18) ^ (a >> 3)) + w[i - 7] +
-             (rotr(b, 17) ^ rotr(b, 19) ^ (b >> 10));
-    }
-    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5],
-             g = h[6], hh = h[7];
-    for (unsigned i = 0; i < 64; ++i) {
-      uint32_t t1 = hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) +
-                    ((e & f) ^ (~e & g)) + k256[i] + w[i];
-      uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) +
-                    ((a & b) ^ (a & c) ^ (b & c));
-      hh = g;
-      g = f;
-      f = e;
-      e = d + t1;
-      d = c;
-      c = b;
-      b = a;
-      a = t1 + t2;
-    }
-    h[0] += a;
-    h[1] += b;
-    h[2] += c;
-    h[3] += d;
-    h[4] += e;
-    h[5] += f;
-    h[6] += g;
-    h[7] += hh;
+  const uint64_t bits = ((uint64_t)first_len + second_len) * 8;
+  while (first_len >= 64) {
+    sha256_block(h, first);
+    first += 64;
+    first_len -= 64;
   }
+
+  uint8_t block[64];
+  size_t used = first_len;
+  if (used)
+    memcpy(block, first, used);
+  if (used && second_len) {
+    size_t take = second_len < 64 - used ? second_len : 64 - used;
+    memcpy(block + used, second, take);
+    second += take;
+    second_len -= take;
+    used += take;
+    if (used == 64) {
+      sha256_block(h, block);
+      used = 0;
+    }
+  }
+  while (second_len >= 64) {
+    sha256_block(h, second);
+    second += 64;
+    second_len -= 64;
+  }
+  if (second_len) {
+    memcpy(block + used, second, second_len);
+    used += second_len;
+  }
+  block[used++] = 0x80;
+  if (used > 56) {
+    memset(block + used, 0, 64 - used);
+    sha256_block(h, block);
+    used = 0;
+  }
+  memset(block + used, 0, 56 - used);
+  for (unsigned i = 0; i < 8; ++i)
+    block[63 - i] = (uint8_t)(bits >> (8 * i));
+  sha256_block(h, block);
   for (unsigned i = 0; i < 32; ++i)
     out[i] = h[i / 4] >> (24 - 8 * (i % 4));
+}
+
+void mesh_crypto_sha256(uint8_t out[32], const uint8_t *data, size_t len) {
+  mesh_crypto_sha256_parts(out, data, len, NULL, 0);
 }
 
 static const uint8_t sbox[256] = {
@@ -134,8 +181,8 @@ static uint8_t multiply(uint8_t a, uint8_t b) {
   }
   return v;
 }
-static void aes128_ecb_encrypt(uint8_t *data, size_t size,
-                               const uint8_t key[16]) {
+void mesh_crypto_aes128_encrypt(uint8_t *data, size_t size,
+                                const uint8_t key[16]) {
   uint8_t rk[176];
   aes_keys(rk, key);
   for (size_t off = 0; off + 16 <= size; off += 16) {
@@ -162,8 +209,8 @@ static void aes128_ecb_encrypt(uint8_t *data, size_t size,
     }
   }
 }
-static void aes128_ecb_decrypt(uint8_t *data, size_t size,
-                               const uint8_t key[16]) {
+void mesh_crypto_aes128_decrypt(uint8_t *data, size_t size,
+                                const uint8_t key[16]) {
   uint8_t rk[176], inverse[256];
   aes_keys(rk, key);
   for (unsigned i = 0; i < 256; ++i)
@@ -197,54 +244,83 @@ static void aes128_ecb_decrypt(uint8_t *data, size_t size,
   }
 }
 
-// The 16-byte PSK and MeshCore's 32-byte zero extension give the same
-// SHA-256 HMAC key block. Only the ciphertext is covered, not the route.
-static void channel_mac(uint8_t tag[2], const uint8_t *cipher, size_t len) {
-  uint8_t buffer[64 + MeshMaxCiphertext], digest[32];
-  memset(buffer, 0x36, 64);
-  for (unsigned i = 0; i < 16; ++i)
-    buffer[i] ^= channel_key[i];
-  memcpy(buffer + 64, cipher, len);
-  sha256(buffer, 64 + len, digest);
-  memset(buffer, 0x5c, 64);
-  for (unsigned i = 0; i < 16; ++i)
-    buffer[i] ^= channel_key[i];
-  memcpy(buffer + 64, digest, 32);
-  sha256(buffer, 96, digest);
+void mesh_channel_init(MeshChannel *channel, const uint8_t key[16]) {
+  uint8_t digest[32];
+  mesh_crypto_sha256(digest, key, sizeof(channel->key));
+  memmove(channel->key, key, sizeof(channel->key));
+  channel->hash = digest[0];
+}
+
+static bool channel_enabled(const MeshChannel *channel) {
+  static const uint8_t disabled[16] = {0};
+  return memcmp(channel->key, disabled, sizeof(disabled)) != 0;
+}
+
+void mesh_crypto_hmac_sha256_2(uint8_t tag[2], const uint8_t *key,
+                               size_t key_len, const uint8_t *data,
+                               size_t len) {
+  uint8_t pad[64], digest[32];
+  if (key_len > sizeof(pad)) {
+    mesh_crypto_sha256(pad, key, key_len);
+    key_len = 32;
+  } else {
+    memcpy(pad, key, key_len);
+  }
+  memset(pad + key_len, 0, sizeof(pad) - key_len);
+  for (size_t i = 0; i < sizeof(pad); ++i)
+    pad[i] ^= 0x36;
+  mesh_crypto_sha256_parts(digest, pad, sizeof(pad), data, len);
+  for (size_t i = 0; i < sizeof(pad); ++i)
+    pad[i] ^= 0x36 ^ 0x5c;
+  mesh_crypto_sha256_parts(digest, pad, sizeof(pad), digest, sizeof(digest));
   memcpy(tag, digest, 2);
 }
 
+// The 16-byte PSK and MeshCore's 32-byte zero extension give the same
+// SHA-256 HMAC key block. Only the ciphertext is covered, not the route.
+static void channel_mac(uint8_t tag[2], const uint8_t *cipher, size_t len,
+                        const uint8_t key[16]) {
+  mesh_crypto_hmac_sha256_2(tag, key, 16, cipher, len);
+}
+
 bool mesh_channel_open(uint8_t plain[MeshMaxCiphertext], const uint8_t *group,
-                       size_t len) {
+                       size_t len, const MeshChannel *channel) {
   if (len < 19 || len > 3 + MeshMaxCiphertext || (len - 3) % 16 ||
-      group[0] != ChannelHash)
+      group[0] != channel->hash || !channel_enabled(channel))
     return false;
   len -= 3;
   uint8_t tag[2];
-  channel_mac(tag, group + 3, len);
+  channel_mac(tag, group + 3, len, channel->key);
   if ((tag[0] ^ group[1]) | (tag[1] ^ group[2]))
     return false;
   memcpy(plain, group + 3, len);
-  aes128_ecb_decrypt(plain, len, channel_key);
+  mesh_crypto_aes128_decrypt(plain, len, channel->key);
   return true;
 }
 
-size_t mesh_channel_packet(uint8_t out[255], uint32_t timestamp,
-                           const char *text) {
+size_t mesh_channel_packet_for(uint8_t out[255], uint32_t timestamp,
+                               const char *text, const MeshChannel *channel) {
+  if (!channel_enabled(channel))
+    return 0;
   size_t n = strlen(text);
   if (!n || n > MeshMaxCiphertext - 5)
     return 0;
   size_t size = (5 + n + 15) & ~(size_t)15;
   out[0] = 0x16; // v1, group text, direct
   out[1] = 0;    // no relay hashes
-  out[2] = ChannelHash;
+  out[2] = channel->hash;
   uint8_t *block = out + 5;
   for (unsigned i = 0; i < 4; ++i)
     block[i] = (uint8_t)(timestamp >> (8 * i));
   block[4] = 0; // Plain text, attempt zero.
   memcpy(block + 5, text, n);
   memset(block + 5 + n, 0, size - 5 - n);
-  aes128_ecb_encrypt(block, size, channel_key);
-  channel_mac(out + 3, block, size);
+  mesh_crypto_aes128_encrypt(block, size, channel->key);
+  channel_mac(out + 3, block, size, channel->key);
   return size + 5;
+}
+
+size_t mesh_channel_packet(uint8_t out[255], uint32_t timestamp,
+                           const char *text) {
+  return mesh_channel_packet_for(out, timestamp, text, &mesh_test_channel);
 }

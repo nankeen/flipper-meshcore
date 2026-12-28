@@ -2,6 +2,8 @@
 // Wire layouts: MeshCore examples/companion_radio/MyMesh.cpp. The USB worker
 // is the only writer of the contact list, offline queue and protocol session.
 #include "companion.h"
+#include "bench.h"
+#include "engine/engine.h"
 #include "mesh/channel.h"
 #include "mesh/identity.h"
 #include "node.h"
@@ -12,7 +14,13 @@
 #include <string.h>
 #include <toolbox/saved_struct.h>
 
-enum { MaxContacts = 16, InboxSize = 12, ContactSize = 148, MaxLine = 159 };
+enum {
+  MaxContacts = 16,
+  InboxSize = 12,
+  ContactSize = 148,
+  MaxLine = 159,
+  MaxChannels = 8
+};
 enum { Unsupported = 1, NotFound, Full, BadState, FileError, Illegal };
 enum { Starting, Ready, Active, NoUsb, NoIdentity };
 typedef struct {
@@ -26,8 +34,9 @@ typedef struct {
 } Advert;
 typedef struct {
   uint32_t timestamp;
-  uint8_t path;
-  char text[SerialMax - 11 + 1];
+  uint8_t path, channel, peer[6];
+  bool direct;
+  char text[SerialMax - 16 + 1];
 } Message;
 struct Companion {
   MeshSerial usb;
@@ -35,11 +44,25 @@ struct Companion {
   Storage *storage;
   Node node;
   char name[32];
-  atomic_uint offset, status, sf, arm_until;
+  uint8_t
+      location[8]; // Signed little-endian microdegrees; sharing defaults off.
+  uint8_t manual_contacts, share_location;
+  atomic_uint offset, status, sf, tx_epoch, live_token;
+  uint32_t token_counter;
+  atomic_bool tx_enabled, rx_busy;
+  Engine *engine;
+  int8_t tx_power;
+  char channel_names[MaxChannels][32];
+  MeshChannel channels[MaxChannels];
   FuriMessageQueue *outbound;
   uint8_t version[2];
   atomic_bool usb_started, ble_started, ble_ready;
-  bool sending, pending_ble, usb_ready;
+  bool sending, pending_ble, pending_direct, pending_flood, usb_ready;
+  uint32_t pending_generation, pending_epoch, pending_tag;
+  struct {
+    uint32_t tag, since, generation;
+    bool active;
+  } ack[2];
   uint8_t origin;
   Contact contacts[MaxContacts];
   uint32_t lastmod;
@@ -51,6 +74,16 @@ static uint32_t get32(const uint8_t *b) {
   return b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) |
          ((uint32_t)b[3] << 24);
 }
+static bool coordinate_valid(uint32_t value, uint32_t limit) {
+  // Accept [-limit, limit] encoded in two's complement.
+  return value <= limit || value >= (uint32_t)(0u - limit);
+}
+
+static bool location_valid(const uint8_t *location) {
+  return coordinate_valid(get32(location), 90000000u) &&
+         coordinate_valid(get32(location + 4), 180000000u);
+}
+
 static void put32(uint8_t *b, uint32_t x) {
   for (unsigned i = 0; i < 4; ++i)
     b[i] = x >> (8 * i);
@@ -77,9 +110,8 @@ uint32_t companion_time(const Companion *c) {
 static void contact_path(char path[64], unsigned i) {
   snprintf(path, 64, TRAFFIC_DIR "/contact%02u.bin", i);
 }
-static void install(Companion *c, unsigned i, const MeshPacket *p,
-                    uint32_t modified) {
-  Contact *ct = &c->contacts[i];
+static void contact_from_advert(Contact *ct, const MeshPacket *p,
+                                uint32_t modified) {
   memcpy(ct->key, p->key, 32);
   ct->type = p->advert_type;
   memcpy(ct->name, p->text, sizeof(ct->name));
@@ -87,6 +119,11 @@ static void install(Companion *c, unsigned i, const MeshPacket *p,
   ct->latitude = p->latitude;
   ct->longitude = p->longitude;
   ct->modified = modified;
+}
+
+static void install(Companion *c, unsigned i, const MeshPacket *p,
+                    uint32_t modified) {
+  contact_from_advert(&c->contacts[i], p, modified);
   if (modified > c->lastmod)
     c->lastmod = modified;
 }
@@ -156,6 +193,12 @@ static uint8_t learn(Companion *c, const MeshPacket *p, uint32_t received,
     return Illegal;
   int index = find(c, p->key);
   bool fresh = index < 0;
+  if (fresh && notify && c->manual_contacts) {
+    Contact discovered;
+    contact_from_advert(&discovered, p, received);
+    broadcast_contact(c, &discovered, 0x8a);
+    return 0;
+  }
   if (fresh)
     index = find(c, NULL);
   if (index < 0) {
@@ -189,31 +232,97 @@ static bool load_advert(unsigned index, Advert *a) {
          a->size <= sizeof(a->data) && a->modified;
 }
 
-void companion_receive(Companion *c, const MeshPacket *p, uint32_t received) {
+void companion_receive(Companion *c, MeshPacket *p, const uint8_t *data,
+                       size_t len, uint32_t received) {
+  mesh_parse_channels(p, data, len, c->channels, MaxChannels);
   if (c->status == NoIdentity)
     return;
-  if (p->verified) {
+  engine_rx(c->engine, data, len);
+  if (p->verified)
     learn(c, p, received, true);
-  } else if (p->channel_mac) {
-    size_t len = strlen(p->text);
-    if (len >= sizeof(c->inbox[0].text))
-      return;
-    for (unsigned i = 0; i < InboxSize; i++) {
-      const Message *m = &c->inbox[i];
-      if (m->timestamp == p->timestamp && !strcmp(m->text, p->text))
-        return;
-    }
-    Message *m = &c->inbox[(c->first + c->count) % InboxSize];
-    if (c->count == InboxSize)
-      c->first = (c->first + 1) % InboxSize;
-    else
-      c->count++;
-    m->timestamp = p->timestamp;
-    m->path = p->path;
-    memcpy(m->text, p->text, len + 1);
-    push(c, 0x83);
-  }
 }
+
+static uint32_t engine_ms(void *context) {
+  (void)context;
+  return (uint64_t)furi_get_tick() * 1000u / furi_kernel_get_tick_frequency();
+}
+
+static uint32_t engine_utc(void *context) { return companion_time(context); }
+
+static void engine_random(void *context, uint8_t *data, size_t len) {
+  (void)context;
+  furi_hal_random_fill_buf(data, len);
+}
+
+static bool engine_rx_busy(void *context) {
+  return ((const Companion *)context)->rx_busy;
+}
+
+static bool engine_channel(void *context, unsigned slot, uint8_t *hash,
+                           uint8_t key[16]) {
+  Companion *c = context;
+  if (slot >= MaxChannels || !c->channel_names[slot][0])
+    return false;
+  *hash = c->channels[slot].hash;
+  memcpy(key, c->channels[slot].key, 16);
+  return true;
+}
+
+static Message *reserve_message(Companion *c) {
+  Message *m = &c->inbox[(c->first + c->count) % InboxSize];
+  if (c->count == InboxSize)
+    c->first = (c->first + 1) % InboxSize;
+  else
+    ++c->count;
+  return m;
+}
+
+static void engine_group_recv(void *context, unsigned slot, uint32_t timestamp,
+                              uint8_t path, const uint8_t *text, size_t len) {
+  Companion *c = context;
+  if (len >= sizeof(c->inbox[0].text) || !mesh_text_valid(text, len))
+    return;
+  Message *m = reserve_message(c);
+  m->direct = false;
+  m->channel = slot;
+  m->timestamp = timestamp;
+  m->path = path;
+  memcpy(m->text, text, len);
+  m->text[len] = 0;
+  push(c, 0x83);
+}
+
+static bool engine_peer(void *context, unsigned slot, uint8_t key[32]) {
+  Companion *c = context;
+  if (slot >= MaxContacts || !c->contacts[slot].modified)
+    return false;
+  memcpy(key, c->contacts[slot].key, 32);
+  return true;
+}
+
+static bool engine_message(void *context, const uint8_t key[32],
+                           uint32_t timestamp, uint8_t path,
+                           const uint8_t *text, size_t len) {
+  Companion *c = context;
+  if (len >= sizeof(c->inbox[0].text) || !mesh_text_valid(text, len))
+    return false;
+  for (unsigned i = 0; i < InboxSize; ++i) {
+    const Message *m = &c->inbox[i];
+    if (m->direct && m->timestamp == timestamp && !memcmp(m->peer, key, 6) &&
+        strlen(m->text) == len && !memcmp(m->text, text, len))
+      return true;
+  }
+  Message *m = reserve_message(c);
+  m->direct = true;
+  m->timestamp = timestamp;
+  m->path = path;
+  memcpy(m->peer, key, 6);
+  memcpy(m->text, text, len);
+  m->text[len] = 0;
+  push(c, 0x83);
+  return true;
+}
+
 static void next_message(Companion *c) {
   if (!c->count) {
     reply(c, (const uint8_t[]){10}, 1);
@@ -221,36 +330,171 @@ static void next_message(Companion *c) {
   }
   Message *m = &c->inbox[c->first];
   bool v3 = c->version[c->origin] >= 3;
-  uint8_t buf[SerialMax] = {v3 ? 17 : 8};
+  uint8_t buf[SerialMax] = {m->direct ? (v3 ? 16 : 7) : (v3 ? 17 : 8)};
   size_t start =
       v3 ? 4 : 1; // SNR unavailable on the CC1101; reserved fields zero
-  buf[start + 1] = m->path;
-  put32(buf + start + 3, m->timestamp);
+  if (m->direct) {
+    memcpy(buf + start, m->peer, 6);
+    start += 6;
+  } else {
+    buf[start++] = m->channel;
+  }
+  buf[start++] = m->path;
+  buf[start++] = 0; // Plain text.
+  put32(buf + start, m->timestamp);
+  start += 4;
   size_t len = strlen(m->text);
-  memcpy(buf + start + 7, m->text, len);
-  if (reply(c, buf, start + 7 + len)) {
+  memcpy(buf + start, m->text, len);
+  if (reply(c, buf, start + len)) {
     c->first = (c->first + 1) % InboxSize;
     c->count--;
   }
 }
 
-// Radio thread owns the CC1101. Do not acknowledge a send until the
-// asynchronous hardware burst has finished in that same transport session.
-static void submit(Companion *c, const uint8_t *cmd, size_t len) {
-  RadioRequest r = {.ble = c->origin != 0};
-  if (c->origin) {
-    if (!c->ble_started || !ble_is_connected(c->ble))
-      return status(c, BadState);
-    r.generation = ble_session(c->ble);
-  } else {
-    if (!c->usb_started)
-      return status(c, BadState);
-    r.generation = c->usb.generation;
+static size_t self_advert(Companion *c, uint8_t out[255]) {
+  return mesh_advert_packet(out, c->node.seed, c->node.key, companion_time(c),
+                            c->name, c->share_location ? c->location : NULL);
+}
+
+static void channel_path(char path[64], unsigned slot) {
+  snprintf(path, 64, TRAFFIC_DIR "/channel%02u.bin", slot);
+}
+
+static bool channel_valid(const uint8_t record[48]) {
+  const uint8_t *end = memchr(record, 0, 32);
+  static const uint8_t zero[16] = {0};
+  return end && (*record ? mesh_text_valid(record, end - record) &&
+                               memcmp(record + 32, zero, 16) != 0
+                         : memcmp(record + 32, zero, 16) == 0);
+}
+
+static void install_channel(Companion *c, unsigned slot,
+                            const uint8_t record[48]) {
+  strcpy(c->channel_names[slot], (const char *)record);
+  mesh_channel_init(&c->channels[slot], record + 32);
+}
+
+static uint32_t session(const Companion *c, bool ble) {
+  return ble ? ble_session(c->ble) : c->usb.generation;
+}
+
+static bool attached(const Companion *c, bool ble) {
+  return ble ? c->ble_started && ble_is_connected(c->ble) : c->usb_started;
+}
+
+static bool engine_enabled(void *context) {
+  return companion_tx_enabled(context);
+}
+
+static bool engine_send(void *context, const uint8_t *bytes, size_t len,
+                        bool app) {
+  Companion *c = context;
+  RadioRequest r = {.app = app,
+                    .tx_power = c->tx_power,
+                    .size = len,
+                    .tx_epoch = app ? c->pending_epoch : c->tx_epoch};
+  if (app) {
+    r.ble = c->pending_ble;
+    r.generation = c->pending_generation;
   }
-  if (cmd[0] == 3) {
+  if (!companion_can_send(c, &r))
+    return false;
+  memcpy(r.bytes, bytes, len);
+  if (!++c->token_counter)
+    ++c->token_counter;
+  r.token = c->token_counter;
+  c->live_token = r.token;
+  if (furi_message_queue_put(c->outbound, &r, 0) == FuriStatusOk)
+    return true;
+  c->live_token = 0;
+  return false;
+}
+
+static void engine_tx_finished(void *context) {
+  Companion *c = context;
+  c->live_token = 0;
+}
+
+static void engine_ack(void *context, uint32_t tag) {
+  Companion *c = context;
+  uint32_t now = engine_ms(c);
+  for (unsigned i = 0; i < 2; ++i) {
+    if (!c->ack[i].active || c->ack[i].tag != tag ||
+        c->ack[i].generation != session(c, i) || !attached(c, i) ||
+        now - c->ack[i].since > 15000)
+      continue;
+    c->ack[i].active = false;
+    uint8_t buf[9] = {0x82};
+    put32(buf + 1, tag);
+    put32(buf + 5, now - c->ack[i].since);
+    c->origin = i;
+    reply(c, buf, sizeof(buf));
+  }
+}
+
+static void engine_sent(void *context, bool complete) {
+  Companion *c = context;
+  c->sending = false;
+  if (!attached(c, c->pending_ble) ||
+      c->pending_generation != session(c, c->pending_ble))
+    return;
+  c->origin = c->pending_ble;
+  if (!complete || !c->pending_direct)
+    return status(c, complete ? 0 : BadState);
+  unsigned i = c->origin;
+  c->ack[i].tag = c->pending_tag;
+  c->ack[i].since = engine_ms(c);
+  c->ack[i].generation = c->pending_generation;
+  c->ack[i].active = true;
+  uint8_t sent[10] = {6, c->pending_flood};
+  put32(sent + 2, c->pending_tag);
+  put32(sent + 6, 15000);
+  reply(c, sent, sizeof(sent));
+}
+
+static const EngineHooks engine_hooks = {
+    .ms = engine_ms,
+    .utc = engine_utc,
+    .random = engine_random,
+    .send = engine_send,
+    .tx_finished = engine_tx_finished,
+    .tx_enabled = engine_enabled,
+    .rx_busy = engine_rx_busy,
+    .channel = engine_channel,
+    .group = engine_group_recv,
+    .peer = engine_peer,
+    .message = engine_message,
+    .ack = engine_ack,
+    .sent = engine_sent,
+};
+
+static void submit(Companion *c, const uint8_t *cmd, size_t len) {
+  if (!attached(c, c->origin) || !companion_tx_enabled(c) || c->sending ||
+      companion_time(c) < 1704067200U)
+    return status(c, BadState);
+
+  bool queued;
+  if (cmd[0] == 2) {
+    if (len < 14 || cmd[1] || cmd[2] > 3 ||
+        !mesh_text_valid(cmd + 13, len - 13))
+      return status(c, Illegal);
+    int peer = -1;
+    for (unsigned i = 0; i < MaxContacts; ++i) {
+      if (!c->contacts[i].modified || memcmp(c->contacts[i].key, cmd + 7, 6))
+        continue;
+      if (peer >= 0)
+        return status(c, Illegal); // ambiguous prefix
+      peer = i;
+    }
+    if (peer < 0)
+      return status(c, NotFound);
+    queued =
+        engine_direct(c->engine, c->contacts[peer].key, get32(cmd + 3), cmd[2],
+                      cmd + 13, len - 13, &c->pending_tag, &c->pending_flood);
+  } else if (cmd[0] == 3) {
     if (len < 8 || cmd[1] || !mesh_text_valid(cmd + 7, len - 7))
       return status(c, Illegal);
-    if (cmd[2])
+    if (cmd[2] >= MaxChannels || !c->channel_names[cmd[2]][0])
       return status(c, NotFound);
     char line[MaxLine + 1];
     size_t n = strlen(c->name);
@@ -260,53 +504,47 @@ static void submit(Companion *c, const uint8_t *cmd, size_t len) {
     memcpy(line + n, ": ", 2);
     memcpy(line + n + 2, cmd + 7, len - 7);
     line[n + 2 + len - 7] = 0;
-    r.size = mesh_channel_packet(r.bytes, get32(cmd + 3), line);
+    const MeshChannel *channel = &c->channels[cmd[2]];
+    queued = engine_group(c->engine, channel->key, channel->hash,
+                          get32(cmd + 3), line);
   } else {
     if (len > 2 || (len == 2 && cmd[1]))
       return status(c, Unsupported);
-    if (!companion_armed(c))
-      return status(c, BadState);
-    r.size = mesh_advert_packet(r.bytes, c->node.seed, c->node.key,
-                                companion_time(c), c->name);
+    uint8_t app[32];
+    size_t size =
+        mesh_advert_data(app, c->name, c->share_location ? c->location : NULL);
+    queued = size && engine_advert(c->engine, app, size);
   }
-  bool session_ok =
-      r.ble ? (ble_is_connected(c->ble) && r.generation == ble_session(c->ble))
-            : r.generation == c->usb.generation;
-  if (!r.size || !companion_armed(c) || c->sending || c->sf != RxSf8 ||
-      !session_ok || companion_time(c) < 1704067200U ||
-      furi_message_queue_put(c->outbound, &r, 0) != FuriStatusOk)
+  if (!queued)
     return status(c, BadState);
   c->sending = true;
-  c->pending_ble = r.ble;
+  c->pending_ble = c->origin;
+  c->pending_generation = session(c, c->origin);
+  c->pending_epoch = c->tx_epoch;
+  c->pending_direct = cmd[0] == 2;
 }
-void companion_result(Companion *c, uint32_t generation, bool complete,
-                      bool ble) {
-  bool same =
-      ble ? (generation == ble_session(c->ble) && ble_is_connected(c->ble))
-          : generation == c->usb.generation;
-  if (same && c->sending && c->pending_ble == ble) {
-    c->sending = false;
-    uint8_t saved = c->origin;
-    c->origin = ble ? 1 : 0;
-    status(c, complete ? 0 : BadState);
-    c->origin = saved;
-  }
+
+void companion_result(Companion *c, uint32_t token, bool complete) {
+  if (token == c->live_token)
+    engine_tx_result(c->engine, complete);
 }
+void companion_tick(Companion *c) { engine_loop(c->engine); }
+
 static void command(void *context, const uint8_t *cmd, size_t len) {
   Companion *c = context;
   uint8_t buf[256] = {0};
   switch (cmd[0]) {
-  case 22: // DEVICE_QUERY: protocol v3, 16 contacts and one channel
+  case 22: // DEVICE_QUERY: the tested iOS app expects protocol v3 here.
     if (len < 2)
       break;
     c->version[c->origin] = cmd[1];
     buf[0] = 13;
     buf[1] = 3;
     buf[2] = MaxContacts / 2;
-    buf[3] = 1;
+    buf[3] = MaxChannels;
     memcpy(buf + 8, __DATE__, 11);
     strcpy((char *)buf + 20, "Flipper Zero CC1101");
-    strcpy((char *)buf + 60, "Flipper-MC 0.4.0");
+    strcpy((char *)buf + 60, "Flipper-MC 0.6.0");
     // Match the current wire size. Client repeat and path mode remain zero;
     // this companion does not advertise those newer capabilities.
     reply(c, buf, 82);
@@ -321,8 +559,12 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
     c->status = Active;
     buf[0] = 5;
     buf[1] = 1;
-    // The protocol uses unsigned dBm. Zero indicates no selectable gain.
+    buf[2] = (uint8_t)c->tx_power; // Signed dBm on the wire.
+    buf[3] = BenchMaxDbm;
     memcpy(buf + 4, c->node.key, 32);
+    memcpy(buf + 36, c->location, sizeof(c->location));
+    buf[45] = c->share_location;
+    buf[47] = c->manual_contacts;
     uint8_t sf = c->sf;
     put32(buf + 48, sf == RxSf8 ? 869618 : 910525);
     put32(buf + 52, 62500);
@@ -335,6 +577,7 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
       reply(c, (const uint8_t[]){0x83}, 1);
     return;
   }
+  case 2:
   case 3:
   case 7:
     submit(c, cmd, len);
@@ -371,6 +614,45 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
   case 10:
     next_message(c);
     return;
+  case 11: { // Tune to a supported CC1101 capture profile, never arbitrary RF.
+    if ((len != 11 && len != 12) || (len == 12 && cmd[11]) ||
+        get32(cmd + 5) != 62500 || cmd[10] != 8)
+      break;
+    uint32_t freq = get32(cmd + 1);
+    uint8_t sf = cmd[9];
+    if (!((freq == 869618 && sf == RxSf8) || (freq == 910525 && sf == RxSf7)))
+      break;
+    if (!saved_struct_save(TRAFFIC_DIR "/radio.bin", &sf, sizeof(sf), 0x52, 1))
+      return status(c, FileError);
+    companion_select_band(c, sf);
+    return status(c, 0);
+  }
+  case 12: { // Select a nominal PA level without exceeding the request.
+    if (len != 2)
+      break;
+    int requested = cmd[1] < 128 ? cmd[1] : (int)cmd[1] - 256;
+    if (requested < BenchMinDbm || requested > BenchMaxDbm)
+      break;
+    int8_t nominal = bench_power(requested);
+    if (nominal != c->tx_power) {
+      if (!saved_struct_save(TRAFFIC_DIR "/power.bin", &nominal,
+                             sizeof(nominal), 0x57, 1))
+        return status(c, FileError);
+      companion_set_tx(c, false);
+      c->tx_power = nominal;
+    }
+    return status(c, 0);
+  }
+  case 14: // SET_ADVERT_LATLON; optional altitude is reserved upstream.
+    if (len < 9 || !location_valid(cmd + 1))
+      break;
+    if (memcmp(c->location, cmd + 1, sizeof(c->location))) {
+      if (!saved_struct_save(TRAFFIC_DIR "/location.bin", cmd + 1,
+                             sizeof(c->location), 0x4c, 1))
+        return status(c, FileError);
+      memcpy(c->location, cmd + 1, sizeof(c->location));
+    }
+    return status(c, 0);
   case 15:
   case 30: {
     if (len != 33)
@@ -392,8 +674,7 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
   case 17: {
     buf[0] = 11;
     if (len == 1 || (len == 33 && !memcmp(cmd + 1, c->node.key, 32))) {
-      size_t n = mesh_advert_packet(buf + 1, c->node.seed, c->node.key,
-                                    companion_time(c), c->name);
+      size_t n = self_advert(c, buf + 1);
       if (!n)
         return status(c, BadState);
       buf[1] = 0x11; // export canonical advert, never transmit it here
@@ -438,13 +719,58 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
   case 31:
     if (len != 2)
       break;
-    if (cmd[1])
+    if (cmd[1] >= MaxChannels)
       return status(c, NotFound);
     buf[0] = 18;
-    memcpy(buf + 2, "#test", 5);
-    memcpy(buf + 34, mesh_channel_key(), 16);
+    buf[1] = cmd[1];
+    strcpy((char *)buf + 2, c->channel_names[cmd[1]]);
+    memcpy(buf + 34, c->channels[cmd[1]].key, 16);
     reply(c, buf, 50);
     return;
+  case 32: {
+    if (len == 66)
+      return status(c, Unsupported); // Upstream companion accepts 128-bit keys.
+    if (len != 50 || !channel_valid(cmd + 2))
+      break;
+    if (cmd[1] >= MaxChannels)
+      return status(c, NotFound);
+    char path[64];
+    channel_path(path, cmd[1]);
+    if (!saved_struct_save(path, cmd + 2, 48, 0x47, 1))
+      return status(c, FileError);
+    install_channel(c, cmd[1], cmd + 2);
+    // Purge queued and recently drained messages belonging to the old slot.
+    for (unsigned i = 0; i < InboxSize; ++i)
+      if (!c->inbox[i].direct && c->inbox[i].channel == cmd[1])
+        c->inbox[i].text[0] = '\0';
+    unsigned kept = 0;
+    for (unsigned i = 0; i < c->count; ++i) {
+      unsigned src = (c->first + i) % InboxSize;
+      if (!c->inbox[src].text[0])
+        continue;
+      unsigned dst = (c->first + kept++) % InboxSize;
+      if (dst != src) {
+        c->inbox[dst] = c->inbox[src];
+        c->inbox[src].text[0] = '\0';
+      }
+    }
+    c->count = kept;
+    return status(c, 0);
+  }
+  case 38: { // Contact discovery and location policy; no telemetry or
+             // multi-ACK.
+    if (len < 2 || len > 5 || cmd[1] > 1 || (len >= 3 && cmd[2]) ||
+        (len >= 4 && cmd[3] > 1) || (len >= 5 && cmd[4]))
+      break;
+    uint8_t prefs[] = {cmd[1], len >= 4 ? cmd[3] : c->share_location};
+    if ((prefs[0] != c->manual_contacts || prefs[1] != c->share_location) &&
+        !saved_struct_save(TRAFFIC_DIR "/prefs.bin", prefs, sizeof(prefs), 0x50,
+                           1))
+      return status(c, FileError);
+    c->manual_contacts = prefs[0];
+    c->share_location = prefs[1];
+    return status(c, 0);
+  }
   default:
     return status(c, Unsupported);
   }
@@ -463,6 +789,7 @@ Companion *companion_alloc(int32_t utc_offset) {
   memset(c, 0, sizeof(*c));
   c->offset = utc_offset;
   c->sf = RxSf8;
+  c->tx_power = BenchMinDbm;
   c->ble = ble_alloc();
   c->outbound = furi_message_queue_alloc(1, sizeof(RadioRequest));
   return c;
@@ -481,6 +808,10 @@ void companion_start(Companion *c, Storage *storage, FuriEventFlag *events) {
   if (!saved_struct_load(TRAFFIC_DIR "/name.bin", c->name, 32, 0x4e, 1) ||
       c->name[31] || !mesh_text_valid((uint8_t *)c->name, strlen(c->name)))
     strcpy(c->name, "FZ");
+  if (!saved_struct_load(TRAFFIC_DIR "/location.bin", c->location,
+                         sizeof(c->location), 0x4c, 1) ||
+      !location_valid(c->location))
+    memset(c->location, 0, sizeof(c->location));
   uint32_t offset;
   if (saved_struct_load(TRAFFIC_DIR "/clock.bin", &offset, sizeof(offset), 0x43,
                         1) &&
@@ -488,6 +819,40 @@ void companion_start(Companion *c, Storage *storage, FuriEventFlag *events) {
       (furi_hal_rtc_get_timestamp() < 1704067200U ||
        (offset + 86400u) <= 172800u))
     c->offset = offset;
+  uint8_t prefs[2], sf;
+  int8_t nominal;
+  if (saved_struct_load(TRAFFIC_DIR "/power.bin", &nominal, sizeof(nominal),
+                        0x57, 1) &&
+      nominal >= BenchMinDbm && nominal <= BenchMaxDbm &&
+      nominal == bench_power(nominal))
+    c->tx_power = nominal;
+  if (saved_struct_load(TRAFFIC_DIR "/prefs.bin", prefs, sizeof(prefs), 0x50,
+                        1) &&
+      prefs[0] <= 1 && prefs[1] <= 1) {
+    c->manual_contacts = prefs[0];
+    c->share_location = prefs[1];
+  }
+  if (saved_struct_load(TRAFFIC_DIR "/radio.bin", &sf, sizeof(sf), 0x52, 1) &&
+      (sf == RxSf7 || sf == RxSf8))
+    companion_select_band(c, sf);
+  for (unsigned i = 0; i < MaxChannels; ++i) {
+    char path[64];
+    uint8_t record[48];
+    channel_path(path, i);
+    if (saved_struct_load(path, record, sizeof(record), 0x47, 1) &&
+        channel_valid(record)) {
+      install_channel(c, i, record);
+    } else if (storage_common_stat(storage, path, NULL) == FSE_NOT_EXIST) {
+      // Standard MeshCore layout: slot 0 is Public, slot 1 is our test channel.
+      if (i == 0) {
+        strcpy(c->channel_names[0], "Public");
+        c->channels[0] = mesh_public_channel;
+      } else if (i == 1) {
+        strcpy(c->channel_names[1], "#test");
+        c->channels[1] = mesh_test_channel;
+      }
+    }
+  }
   for (unsigned i = 0; i < MaxContacts; i++) {
     Advert a;
     if (!load_advert(i, &a))
@@ -497,6 +862,7 @@ void companion_start(Companion *c, Storage *storage, FuriEventFlag *events) {
     if (p.verified)
       install(c, i, &p, a.modified);
   }
+  c->engine = engine_alloc(c->node.seed, &engine_hooks, c);
   c->usb_ready = serial_start(&c->usb, events);
   c->ble_ready = ble_start(c->ble, events, ble_command, c);
   c->status = (c->usb_ready || c->ble_ready) ? Ready : NoUsb;
@@ -507,31 +873,23 @@ void companion_stop(Companion *c) {
   ble_stop(c->ble);
   c->usb_ready = c->ble_ready = false;
   c->usb_started = c->ble_started = false;
+  engine_free(c->engine);
+  c->engine = NULL;
   node_clear(&c->node);
 }
 void companion_poll(Companion *c, uint32_t flags) {
   if (flags & SerialReset) {
     serial_reset(&c->usb);
     c->usb_started = false;
-    if (c->sending && !c->pending_ble) {
-      c->sending = false;
-      furi_message_queue_reset(c->outbound);
-    }
+    c->ack[0].active = false;
     c->status = c->ble_started ? Active : Ready;
     c->version[0] = 0;
-    if (!c->ble_started)
-      c->arm_until = 0;
   }
   if (flags & BleReset) {
     c->ble_started = false;
-    if (c->sending && c->pending_ble) {
-      c->sending = false;
-      furi_message_queue_reset(c->outbound);
-    }
+    c->ack[1].active = false;
     c->status = c->usb_started ? Active : Ready;
     c->version[1] = 0;
-    if (!c->usb_started)
-      c->arm_until = 0;
   }
   if (flags & BleInput)
     ble_poll(c->ble, flags);
@@ -552,27 +910,36 @@ const char *companion_status(Companion *c) {
     return ble_is_connected(c->ble) ? "BT*" : "ADV";
   return labels[c->status];
 }
-void companion_band(Companion *c, RxSf sf) { c->sf = sf; }
-bool companion_armed(Companion *c) {
-  uint32_t until = c->arm_until;
-  return until && (int32_t)(until - furi_get_tick()) > 0;
+RxSf companion_band(const Companion *c) { return c->sf; }
+void companion_select_band(Companion *c, RxSf sf) {
+  if (c->sf != (unsigned)sf) {
+    companion_set_tx(c, false);
+    c->sf = sf;
+  }
 }
-bool companion_arm(Companion *c, bool enable) {
-  bool arm =
-      enable && (c->status == Active || c->status == Ready) && c->sf == RxSf8;
-  c->arm_until = arm ? furi_get_tick() + furi_ms_to_ticks(30000) : 0;
-  return arm;
+void companion_rx_busy(Companion *c, bool busy) { c->rx_busy = busy; }
+bool companion_tx_enabled(const Companion *c) {
+  return c->tx_enabled && c->sf == RxSf8;
+}
+bool companion_set_tx(Companion *c, bool enable) {
+  bool on = enable && (c->status == Active || c->status == Ready) &&
+            c->engine && c->sf == RxSf8;
+  if (!on && atomic_exchange(&c->tx_enabled, false))
+    ++c->tx_epoch;
+  if (on)
+    c->tx_enabled = true;
+  return on;
+}
+bool companion_can_send(const Companion *c, const RadioRequest *r) {
+  return companion_tx_enabled(c) && r->tx_epoch == c->tx_epoch &&
+         (!r->token || r->token == c->live_token) &&
+         (!r->app ||
+          (attached(c, r->ble) && r->generation == session(c, r->ble)));
 }
 bool companion_take(Companion *c, RadioRequest *r) {
   if (furi_message_queue_get(c->outbound, r, 0) != FuriStatusOk)
     return false;
-  bool session_ok = r->ble ? (ble_is_connected(c->ble) &&
-                              r->generation == ble_session(c->ble))
-                           : r->generation == c->usb.generation;
-  if (!session_ok)
-    return false;
-  if (!companion_armed(c))
+  if (!companion_can_send(c, r))
     r->size = 0;
-  c->arm_until = 0;
   return true;
 }

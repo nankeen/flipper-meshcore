@@ -6,4 +6,6 @@
 // Caller owns the idle CC1101 and frees the prepared wave after use or cancel.
 // Preparation alone never enables the transmitter.
 const char *bench_prepare(TxWave **wave, const uint8_t *packet, size_t len);
-const char *bench_send(TxWave *wave, bool *complete);
+enum { BenchMinDbm = -30, BenchMaxDbm = 0 };
+int bench_power(int requested_dbm);
+const char *bench_send(TxWave *wave, int nominal_dbm, bool *complete);

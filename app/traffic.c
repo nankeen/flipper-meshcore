@@ -16,7 +16,7 @@ typedef struct {
   uint8_t sf, cr, length;
   const char *tx_result;
   bool app_tx, complete, ble;
-  uint32_t generation;
+  uint32_t token;
   FuriSemaphore *check;
   uint8_t data[255];
 } Frame;
@@ -62,18 +62,16 @@ static bool enqueue(Traffic *t, const Frame *frame, uint32_t timeout) {
 }
 
 // Never keep a handle open between packets: the USB file browser can read
-// the log while radio reception continues. No private payload or GPS bytes.
+// the log while radio reception continues. Never write chat plaintext or GPS.
 static bool append(File *file, const Frame *frame, const MeshPacket *packet) {
   char line[512];
   int n;
   if (frame->tx_result) {
-    n = snprintf(line, sizeof(line),
-                 "%lu TX 869618000 SF8 CR4/8 local %s%s | %s\n",
-                 (unsigned long)frame->timestamp,
-                 frame->app_tx ? (frame->ble ? "BLE " : "USB ") : "",
-                 frame->app_tx ? (frame->data[0] == 0x12 ? "advert" : "#test")
-                               : "#test FZ: Test",
-                 frame->tx_result);
+    n = snprintf(
+        line, sizeof(line), "%lu TX 869618000 SF8 CR4/8 local %s%s | %s\n",
+        (unsigned long)frame->timestamp,
+        frame->app_tx ? (frame->ble ? "BLE " : "USB ") : "",
+        frame->token ? "mesh packet" : "#test FZ: Test", frame->tx_result);
   } else {
     n = snprintf(line, sizeof(line),
                  "%lu RX %lu SF%u CR4/%u %d dBm %uB hdr=%02X hops=%u "
@@ -83,7 +81,7 @@ static bool append(File *file, const Frame *frame, const MeshPacket *packet) {
                  frame->cr, frame->rssi, frame->length, frame->data[0],
                  packet->hops, (unsigned long)packet->timestamp,
                  packet->verified, packet->channel_mac, packet->label,
-                 packet->text);
+                 packet->channel_mac ? "" : packet->text);
   }
   if (n < 0 || (size_t)n >= sizeof(line))
     return false;
@@ -132,8 +130,10 @@ static int32_t consume(void *context) {
   for (;;) {
     uint32_t flags = furi_event_flag_wait(
         t->events, RadioInput | SerialInput | SerialReset | BleInput | BleReset,
-        FuriFlagWaitAny, FuriWaitForever);
-    companion_poll(t->companion, flags);
+        FuriFlagWaitAny, furi_ms_to_ticks(10));
+    if (!(flags & FuriFlagError))
+      companion_poll(t->companion, flags);
+    companion_tick(t->companion);
     if (furi_message_queue_get(t->queue, &frame, 0) != FuriStatusOk)
       continue;
     if (furi_message_queue_get_count(t->queue))
@@ -147,11 +147,10 @@ static int32_t consume(void *context) {
     }
     MeshPacket packet = {0};
     if (!frame.tx_result) {
-      mesh_parse(&packet, frame.data, frame.length);
-      companion_receive(t->companion, &packet, frame.timestamp);
-    } else if (frame.app_tx) {
-      companion_result(t->companion, frame.generation, frame.complete,
-                       frame.ble);
+      companion_receive(t->companion, &packet, frame.data, frame.length,
+                        frame.timestamp);
+    } else if (frame.token) {
+      companion_result(t->companion, frame.token, frame.complete);
     }
     bool saved = append(file, &frame, &packet);
     furi_mutex_acquire(t->lock, FuriWaitForever);
@@ -195,7 +194,7 @@ Traffic *traffic_start(void) {
   furi_record_close(RECORD_STORAGE);
   t->lock = furi_mutex_alloc(FuriMutexTypeNormal);
   t->queue = furi_message_queue_alloc(8, sizeof(Frame));
-  t->worker = furi_thread_alloc_ex("MeshPackets", 12288, consume, t);
+  t->worker = furi_thread_alloc_ex("MeshPackets", 8192, consume, t);
   furi_thread_set_priority(t->worker, FuriThreadPriorityNormal);
   furi_thread_start(t->worker);
   return t;
@@ -228,13 +227,10 @@ void traffic_tx(Traffic *t, const RadioRequest *request, const char *result,
   Frame frame = {.timestamp = traffic_time(t),
                  .sf = RxSf8,
                  .tx_result = result,
-                 .app_tx = request != NULL,
+                 .token = request ? request->token : 0,
+                 .app_tx = request != NULL && request->app,
                  .complete = complete,
                  .ble = request != NULL && request->ble};
-  if (request) {
-    frame.generation = request->generation;
-    frame.data[0] = request->bytes[0];
-  }
   enqueue(t, &frame, FuriWaitForever);
 }
 

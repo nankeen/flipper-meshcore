@@ -58,6 +58,8 @@ void serial_reset(MeshSerial *s) {
 void serial_receive(MeshSerial *s, SerialCommand command, void *context) {
   uint8_t buf[CDC_DATA_SZ];
   int32_t n = furi_hal_cdc_receive(Port, buf, sizeof(buf));
+  if (n > 0)
+    FURI_LOG_D("MeshSerial", "RX %ld B", (long)n);
   uint32_t now = furi_get_tick();
   if (now - s->last_tick > furi_ms_to_ticks(1000))
     s->state = 0;
@@ -106,10 +108,13 @@ bool serial_reply(MeshSerial *s, const uint8_t *data, size_t length) {
     size = remaining > CDC_DATA_SZ ? CDC_DATA_SZ : remaining;
     furi_event_flag_clear(s->events, SerialSent);
     furi_hal_cdc_send(Port, buf + length + 3 - remaining, size);
-    if (furi_event_flag_wait(s->events, SerialSent, FuriFlagWaitAny,
-                             furi_ms_to_ticks(200)) != SerialSent ||
-        s->session != s->generation)
+    uint32_t completed = furi_event_flag_wait(
+        s->events, SerialSent, FuriFlagWaitAny, furi_ms_to_ticks(200));
+    if ((completed & FuriFlagError) || !(completed & SerialSent) ||
+        s->session != s->generation) {
+      FURI_LOG_D("MeshSerial", "CDC reply not completed");
       return false;
+    }
     remaining -= size;
   } while (size == CDC_DATA_SZ);
   return true;

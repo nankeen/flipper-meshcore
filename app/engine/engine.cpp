@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: MIT
+#include "engine.h"
+#include "vendor/Mesh.h"
+#include <new>
+#include <stdlib.h>
+#include <string.h>
+
+namespace {
+struct Platform : mesh::MillisecondClock, mesh::RTCClock, mesh::RNG {
+  const EngineHooks &io;
+  void *ctx;
+  Platform(const EngineHooks &hooks, void *context) : io(hooks), ctx(context) {}
+  unsigned long getMillis() override { return io.ms(ctx); }
+  uint32_t getCurrentTime() override { return io.utc(ctx); }
+  void setCurrentTime(uint32_t) override {
+  } // Clock writes belong to the companion.
+  void random(uint8_t *dst, size_t len) override { io.random(ctx, dst, len); }
+};
+
+enum { PoolSize = 8, PeerSlots = 16, PathSlots = 4 };
+struct Pool : mesh::PacketManager {
+  enum State { Free, Taken, In, Out };
+  struct Slot {
+    mesh::Packet packet;
+    uint32_t due;
+    uint8_t priority;
+    State state;
+  } slots[PoolSize]{};
+  Slot *find(const mesh::Packet *packet) {
+    for (auto &slot : slots)
+      if (&slot.packet == packet)
+        return &slot;
+    return nullptr;
+  }
+  static bool ready(uint32_t now, uint32_t due) {
+    return uint32_t(now - due) < 0x80000000u;
+  }
+  mesh::Packet *allocNew() override {
+    for (auto &slot : slots)
+      if (slot.state == Free) {
+        slot.state = Taken;
+        return &slot.packet;
+      }
+    return nullptr;
+  }
+  void free(mesh::Packet *packet) override { find(packet)->state = Free; }
+  void queueOutbound(mesh::Packet *packet, uint8_t priority,
+                     uint32_t due) override {
+    auto &slot = *find(packet);
+    slot.due = due;
+    slot.priority = priority;
+    slot.state = Out;
+  }
+  void queueInbound(mesh::Packet *packet, uint32_t due) override {
+    auto &slot = *find(packet);
+    slot.due = due;
+    slot.priority = 0;
+    slot.state = In;
+  }
+  int getOutboundCount(uint32_t now) const override {
+    int n = 0;
+    for (const auto &slot : slots)
+      if (slot.state == Out && ready(now, slot.due))
+        ++n;
+    return n;
+  }
+  int count(State state) const {
+    int n = 0;
+    for (const auto &slot : slots)
+      if (slot.state == state)
+        ++n;
+    return n;
+  }
+  int getOutboundTotal() const override { return count(Out); }
+  int getFreeCount() const override { return count(Free); }
+  mesh::Packet *getOutboundByIdx(int n) override {
+    for (auto &slot : slots)
+      if (slot.state == Out && n-- == 0)
+        return &slot.packet;
+    return nullptr;
+  }
+  mesh::Packet *removeOutboundByIdx(int n) override {
+    auto *packet = getOutboundByIdx(n);
+    if (packet)
+      find(packet)->state = Taken;
+    return packet;
+  }
+  mesh::Packet *next(State state, uint32_t now) {
+    Slot *best = nullptr;
+    for (auto &slot : slots)
+      if (slot.state == state && ready(now, slot.due)) {
+        if (!best || slot.priority < best->priority ||
+            (slot.priority == best->priority &&
+             (now - slot.due) > (now - best->due)))
+          best = &slot;
+      }
+    if (!best)
+      return nullptr;
+    best->state = Taken;
+    return &best->packet;
+  }
+  mesh::Packet *getNextInbound(uint32_t now) override { return next(In, now); }
+  mesh::Packet *getNextOutbound(uint32_t now) override {
+    return next(Out, now);
+  }
+};
+
+struct Seen : mesh::MeshTables {
+  struct Entry {
+    uint8_t hash[MAX_HASH_SIZE];
+    bool valid;
+  } entries[64]{};
+  unsigned head = 0;
+  Entry *find(const mesh::Packet *packet) {
+    uint8_t hash[MAX_HASH_SIZE];
+    packet->calculatePacketHash(hash);
+    for (auto &entry : entries)
+      if (entry.valid && !memcmp(entry.hash, hash, sizeof(hash)))
+        return &entry;
+    return nullptr;
+  }
+  bool wasSeen(const mesh::Packet *packet) override {
+    return find(packet) != nullptr;
+  }
+  void markSeen(const mesh::Packet *packet) override {
+    auto &e = entries[head];
+    packet->calculatePacketHash(e.hash);
+    e.valid = true;
+    head = (head + 1) % 64;
+  }
+  void clear(const mesh::Packet *packet) override {
+    if (auto *e = find(packet))
+      e->valid = false;
+  }
+};
+
+struct Bridge : mesh::Radio {
+  Platform &p;
+  uint8_t incoming[MAX_TRANS_UNIT];
+  size_t size = 0;
+  bool app = false, transmitting = false, sent = false;
+  explicit Bridge(Platform &platform) : p(platform) {}
+  int recvRaw(uint8_t *data, int capacity) override {
+    size_t n = size;
+    size = 0;
+    if (n > static_cast<size_t>(capacity))
+      return 0;
+    memcpy(data, incoming, n);
+    return static_cast<int>(n);
+  }
+  uint32_t getEstAirtimeFor(int len) override {
+    // Stock TX: 32 preamble, 2 sync, 2.25 downchirps at SF8/BW62.5,
+    // followed by the 8 header symbols and CR4/8 FEC blocks.
+    return (181248u + ((2u * len + 10u) / 8u) * 32768u + 999u) / 1000u;
+  }
+  float packetScore(float, int) override { return 1.0f; } // No SNR estimator.
+  bool startSendRaw(const uint8_t *data, int len) override {
+    sent = false;
+    return transmitting =
+               p.io.tx_enabled(p.ctx) && p.io.send(p.ctx, data, len, app);
+  }
+  bool isSendComplete() override { return sent; }
+  bool isInRecvMode() const override { return !transmitting; }
+  bool isReceiving() override { return p.io.rx_busy(p.ctx); }
+  void onSendFinished() override {
+    transmitting = sent = false;
+    p.io.tx_finished(p.ctx);
+  }
+};
+
+static void put32(uint8_t *out, uint32_t value) {
+  for (unsigned i = 0; i < 4; ++i)
+    out[i] = static_cast<uint8_t>(value >> (8 * i));
+}
+static uint32_t get32(const uint8_t *p) {
+  return p[0] | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 |
+         uint32_t(p[3]) << 24;
+}
+} // namespace
+
+struct Engine final : Platform, Bridge, Pool, Seen, mesh::Mesh {
+  struct Route {
+    uint8_t key[32], path[MAX_PATH_SIZE], length;
+  } routes[PathSlots]{};
+  unsigned route_head = 0;
+  struct Match {
+    uint8_t key[32], secret[32];
+  } matches[PeerSlots];
+  unsigned matched = 0;
+  mesh::Packet *app_packet = nullptr;
+  // The earliest due packet is chosen by the Dispatcher. Inform the radio
+  // whether it will send an app request or an autonomous response.
+  mesh::Packet *getNextOutbound(uint32_t now) override {
+    auto *packet = Pool::getNextOutbound(now);
+    app = packet && packet == app_packet;
+    return packet;
+  }
+  Engine(const EngineHooks &hooks, void *context, const uint8_t seed[32])
+      : Platform(hooks, context), Bridge(static_cast<Platform &>(*this)),
+        Mesh(static_cast<Bridge &>(*this), static_cast<Platform &>(*this),
+             static_cast<Platform &>(*this), static_cast<Platform &>(*this),
+             static_cast<Pool &>(*this), static_cast<Seen &>(*this)) {
+    self_id.loadSeed(seed);
+    Mesh::begin();
+  }
+  bool allowPacketForward(const mesh::Packet *) override { return false; }
+  float getAirtimeBudgetFactor() const override { return 99.0f; }
+  void finish(mesh::Packet *packet, bool ok) {
+    if (packet == app_packet) {
+      app_packet = nullptr;
+      io.sent(ctx, ok);
+    }
+  }
+  void logTx(mesh::Packet *packet, int) override { finish(packet, true); }
+  void logTxFail(mesh::Packet *packet, int) override { finish(packet, false); }
+  void poll() {
+    if (!io.tx_enabled(ctx)) {
+      while (auto *packet = removeOutboundByIdx(0)) {
+        finish(packet, false);
+        Pool::free(packet);
+      }
+    }
+    Mesh::loop();
+  }
+  int searchPeersByHash(const uint8_t *hash) override {
+    matched = 0;
+    for (unsigned i = 0; i < PeerSlots; ++i) {
+      auto &m = matches[matched];
+      if (io.peer(ctx, i, m.key) && m.key[0] == *hash &&
+          self_id.calcSharedSecret(m.secret, m.key))
+        ++matched;
+    }
+    return matched;
+  }
+  void getPeerSharedSecret(uint8_t *secret, int index) override {
+    memcpy(secret, matches[index].secret, PUB_KEY_SIZE);
+  }
+  int searchChannelsByHash(const uint8_t *hash, mesh::GroupChannel channels[],
+                           int max_matches) override {
+    int n = 0;
+    for (unsigned i = 0; i < 8 && n < max_matches; ++i) {
+      uint8_t id, key[16];
+      if (!io.channel(ctx, i, &id, key) || id != *hash)
+        continue;
+      channels[n].hash[0] = id;
+      memcpy(channels[n].secret, key, sizeof(key));
+      memset(channels[n].secret + sizeof(key), 0, PUB_KEY_SIZE - sizeof(key));
+      ++n;
+    }
+    return n;
+  }
+
+  void onGroupDataRecv(mesh::Packet *packet, uint8_t type,
+                       const mesh::GroupChannel &channel, uint8_t *data,
+                       size_t len) override {
+    if (type != PAYLOAD_TYPE_GRP_TXT || len <= 5 || (data[4] >> 2))
+      return;
+    while (len > 5 && !data[len - 1])
+      --len;
+    if (len == 5)
+      return;
+    for (unsigned i = 0; i < 8; ++i) {
+      uint8_t id, key[16];
+      if (io.channel(ctx, i, &id, key) && id == channel.hash[0] &&
+          !memcmp(key, channel.secret, sizeof(key))) {
+        io.group(ctx, i, get32(data),
+                 packet->isRouteFlood() ? packet->path_len : 0xff, data + 5,
+                 len - 5);
+        return;
+      }
+    }
+  }
+
+  void onAckRecv(mesh::Packet *, uint32_t tag) override { io.ack(ctx, tag); }
+  Route *route(const uint8_t key[32]) {
+    for (auto &entry : routes)
+      if (!memcmp(entry.key, key, 32))
+        return &entry;
+    return nullptr;
+  }
+  bool onPeerPathRecv(mesh::Packet *, int index, const uint8_t *, uint8_t *path,
+                      uint8_t length, uint8_t type, uint8_t *extra,
+                      uint8_t extra_len) override {
+    if (!mesh::Packet::isValidPathLen(length))
+      return false;
+    const uint8_t *key = matches[index].key;
+    auto *entry = route(key);
+    if (!entry) {
+      entry = &routes[route_head];
+      route_head = (route_head + 1) % PathSlots;
+    }
+    memcpy(entry->key, key, 32);
+    entry->length = mesh::Packet::copyPath(entry->path, path, length);
+    if (type == PAYLOAD_TYPE_ACK && extra_len >= 4)
+      io.ack(ctx, get32(extra));
+    return false; // No unsolicited reciprocal flood.
+  }
+  void onPeerDataRecv(mesh::Packet *packet, uint8_t type, int index,
+                      const uint8_t *secret, uint8_t *data,
+                      size_t len) override {
+    if (type != PAYLOAD_TYPE_TXT_MSG || len <= 5 || (data[4] >> 2))
+      return;
+    size_t end = len;
+    const uint8_t *terminator =
+        static_cast<const uint8_t *>(memchr(data + 5, 0, len - 5));
+    if (terminator)
+      end = terminator - data;
+    const uint8_t *key = matches[index].key;
+    if (end == 5 ||
+        !io.message(ctx, key, get32(data),
+                    packet->isRouteFlood() ? packet->path_len : 0xff, data + 5,
+                    end - 5) ||
+        !io.tx_enabled(ctx))
+      return;
+    uint8_t tag[4];
+    mesh::Utils::sha256(tag, sizeof(tag), data, static_cast<int>(end), key,
+                        PUB_KEY_SIZE);
+    mesh::Identity peer;
+    memcpy(peer.pub_key, key, 32);
+    if (packet->isRouteFlood()) {
+      if (auto *answer =
+              createPathReturn(peer, secret, packet->path, packet->path_len,
+                               PAYLOAD_TYPE_ACK, tag, sizeof(tag)))
+        sendFlood(answer, 100);
+    } else if (auto *answer = createAck(tag, sizeof(tag))) {
+      auto *learned = route(key);
+      if (learned)
+        sendDirect(answer, learned->path, learned->length, 100);
+      else
+        sendZeroHop(answer, 100);
+    }
+  }
+  bool start(mesh::Packet *packet, const Route *path, bool flood) {
+    if (!packet)
+      return false;
+    app_packet = packet;
+    if (path)
+      sendDirect(packet, path->path, path->length);
+    else if (flood)
+      sendFlood(packet);
+    else
+      sendZeroHop(packet);
+    return true;
+  }
+  bool available() const { return !app_packet && io.tx_enabled(ctx); }
+};
+
+Engine *engine_alloc(const uint8_t seed[32], const EngineHooks *hooks,
+                     void *context) {
+  void *mem = malloc(sizeof(Engine));
+  return mem ? new (mem) Engine(*hooks, context, seed) : nullptr;
+}
+void engine_free(Engine *e) {
+  if (e) {
+    e->~Engine();
+    volatile uint8_t *bytes = reinterpret_cast<volatile uint8_t *>(e);
+    for (size_t i = 0; i < sizeof(Engine); ++i)
+      bytes[i] = 0;
+    free(e);
+  }
+}
+void engine_loop(Engine *e) {
+  if (e)
+    e->poll();
+}
+void engine_rx(Engine *e, const uint8_t *data, size_t len) {
+  if (!e || !len || len > sizeof(e->incoming))
+    return;
+  e->poll();
+  if (e->size)
+    return; // Only one frame can wait for an in-progress TX.
+  memcpy(e->incoming, data, len);
+  e->size = len;
+  e->poll();
+}
+void engine_tx_result(Engine *e, bool success) {
+  if (e && e->transmitting) {
+    e->sent = success;
+    e->poll();
+  }
+}
+bool engine_advert(Engine *e, const uint8_t *data, size_t len) {
+  return e && e->available() &&
+         e->start(e->createAdvert(e->self_id, data, len), nullptr, false);
+}
+bool engine_group(Engine *e, const uint8_t key[16], uint8_t hash,
+                  uint32_t timestamp, const char *text) {
+  if (!e || !e->available())
+    return false;
+  uint8_t data[5 + MAX_GROUP_DATA_LENGTH];
+  size_t n = strlen(text);
+  if (!n || n > MAX_GROUP_DATA_LENGTH - 5)
+    return false;
+  put32(data, timestamp);
+  data[4] = 0;
+  memcpy(data + 5, text, n);
+  mesh::GroupChannel channel{};
+  channel.hash[0] = hash;
+  memcpy(channel.secret, key, 16);
+  return e->start(
+      e->createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, channel, data, n + 5),
+      nullptr, false);
+}
+bool engine_direct(Engine *e, const uint8_t key[32], uint32_t timestamp,
+                   uint8_t attempt, const uint8_t *text, size_t len,
+                   uint32_t *tag, bool *flood) {
+  if (!e || !e->available() || !len || len > 159 || attempt > 3)
+    return false;
+  mesh::Identity peer;
+  memcpy(peer.pub_key, key, 32);
+  uint8_t secret[32], data[164];
+  if (!e->self_id.calcSharedSecret(secret, key))
+    return false;
+  put32(data, timestamp);
+  data[4] = attempt;
+  memcpy(data + 5, text, len);
+  uint8_t digest[4];
+  mesh::Utils::sha256(digest, sizeof(digest), data, len + 5, e->self_id.pub_key,
+                      PUB_KEY_SIZE);
+  *tag = get32(digest);
+  auto *path = e->route(key);
+  *flood = !path;
+  return e->start(
+      e->createDatagram(PAYLOAD_TYPE_TXT_MSG, peer, secret, data, len + 5),
+      path, true);
+}

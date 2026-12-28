@@ -8,8 +8,9 @@
 
 typedef struct Companion Companion;
 typedef struct {
-  uint32_t generation;
-  bool ble;
+  uint32_t generation, tx_epoch, token;
+  bool ble, app;
+  int8_t tx_power;
   uint8_t size;
   uint8_t bytes[255];
 } RadioRequest;
@@ -21,13 +22,16 @@ uint32_t companion_time(const Companion *c);
 void companion_start(Companion *c, Storage *storage, FuriEventFlag *events);
 void companion_stop(Companion *c);
 void companion_poll(Companion *c, uint32_t flags);
-void companion_receive(Companion *c, const MeshPacket *packet,
-                       uint32_t received);
-void companion_result(Companion *c, uint32_t generation, bool complete,
-                      bool ble);
-// RF thread. The physical arm expires after one send or 30 seconds.
+void companion_receive(Companion *c, MeshPacket *packet, const uint8_t *data,
+                       size_t len, uint32_t received);
+void companion_result(Companion *c, uint32_t token, bool complete);
+void companion_tick(Companion *c);
+// The RF thread owns the toggle and checks it again immediately before TX.
 const char *companion_status(Companion *c);
-void companion_band(Companion *c, RxSf sf);
-bool companion_arm(Companion *c, bool enable);
-bool companion_armed(Companion *c);
+RxSf companion_band(const Companion *c);
+void companion_select_band(Companion *c, RxSf sf);
+void companion_rx_busy(Companion *c, bool busy);
+bool companion_set_tx(Companion *c, bool enable);
+bool companion_tx_enabled(const Companion *c);
+bool companion_can_send(const Companion *c, const RadioRequest *request);
 bool companion_take(Companion *c, RadioRequest *request);

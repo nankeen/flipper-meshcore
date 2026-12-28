@@ -187,6 +187,68 @@ static void check_channel(void) {
   assert(!mesh_channel_packet(built, 100, ""));
 }
 
+static void check_configured_channels(void) {
+  static const uint8_t public_key[16] = {0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd,
+                                         0xea, 0x6a, 0xc9, 0xe5, 0xed, 0xba,
+                                         0xa1, 0x15, 0xcd, 0x72};
+  // The wire hash collides with #test, but the PSKs are different.
+  static const uint8_t private_key[16] = {0xa1, 0x02, 0xb3, 0x04, 0xc5, 0x06,
+                                          0xd7, 0x08, 0xe9, 0x0a, 0xfb, 0x0c,
+                                          0x1d, 0x2e, 0x3f, 0x0b};
+  static const uint8_t private_frame[] = {
+      0x16, 0x00, 0xd9, 0xc4, 0x2a, 0x17, 0x3f, 0xad, 0xdb, 0xb9, 0x46, 0xfb,
+      0x26, 0xa8, 0x43, 0xfa, 0x24, 0x94, 0x0c, 0xd2, 0xa4, 0xc4, 0x78, 0xb0,
+      0x24, 0x50, 0x04, 0xbe, 0x9c, 0xc0, 0x9c, 0x71, 0x01, 0x5a, 0x84, 0xe1,
+      0x2d,
+  };
+  // A valid frame under an all-zero PSK must not open through a disabled slot.
+  static const uint8_t zero_key[16] = {0};
+  static const uint8_t zero_frame[] = {
+      0x16, 0x00, 0x37, 0x62, 0x19, 0x82, 0x84, 0xa1, 0x0d, 0x30, 0x80,
+      0x0b, 0x51, 0xf9, 0x1b, 0xba, 0xdb, 0x93, 0x37, 0xf9, 0xdf,
+  };
+  MeshChannel slots[4];
+  mesh_channel_init(&slots[0], mesh_test_channel.key);
+  mesh_channel_init(&slots[1], zero_key);
+  mesh_channel_init(&slots[2], public_key);
+  mesh_channel_init(&slots[3], private_key);
+  assert(slots[0].hash == 0xd9 && slots[1].hash == 0x37 &&
+         slots[2].hash == 0x11 && slots[3].hash == 0xd9);
+
+  MeshPacket p;
+  mesh_parse_channels(&p, test_channel, sizeof(test_channel), slots, 4);
+  assert(p.channel_mac && !p.verified && p.channel == 0 &&
+         p.timestamp == 1700000001 && !strcmp(p.text, "Ada: Hello from MeshCore"));
+  mesh_parse_channels(&p, other_channel, sizeof(other_channel), slots, 4);
+  assert(p.channel_mac && !p.verified && p.channel == 2 &&
+         p.timestamp == 1700000001 && !strcmp(p.text, "Ada: Hello from MeshCore"));
+  mesh_parse_channels(&p, private_frame, sizeof(private_frame), slots, 4);
+  assert(p.channel_mac && !p.verified && p.channel == 3 &&
+         p.timestamp == 0x12345678 && !strcmp(p.text, "N: Private channel"));
+  assert(!strcmp(p.label, "Group MAC"));
+
+  uint8_t built[255];
+  size_t len = mesh_channel_packet_for(built, 0x12345678, "N: Private channel",
+                                       &slots[3]);
+  assert(len == sizeof(private_frame) && !memcmp(built, private_frame, len));
+  built[3] ^= 1;
+  mesh_parse_channels(&p, built, len, slots, 4);
+  assert(!p.channel_mac && !p.text[0] && !p.timestamp &&
+         !strcmp(p.label, "Group"));
+  mesh_parse_channels(&p, zero_frame, sizeof(zero_frame), slots, 4);
+  assert(!p.channel_mac && !p.text[0] && !strcmp(p.label, "Group"));
+  assert(!mesh_channel_packet_for(built, 42, "Disabled", &slots[1]));
+
+  mesh_parse_channels(&p, test_channel, sizeof(test_channel), NULL, 0);
+  assert(!p.channel_mac && !p.text[0] && !strcmp(p.label, "Group"));
+  mesh_channel_init(&slots[2], zero_key);
+  mesh_channel_init(&slots[3], public_key);
+  mesh_parse_channels(&p, other_channel, sizeof(other_channel), slots, 4);
+  assert(p.channel_mac && p.channel == 3 && p.timestamp == 1700000001);
+  mesh_parse_channels(&p, private_frame, sizeof(private_frame), slots, 4);
+  assert(!p.channel_mac && !p.text[0] && !strcmp(p.label, "Group"));
+}
+
 static void check_envelopes(void) {
   MeshPacket p;
   reject(NULL, 0);
@@ -224,6 +286,7 @@ static void check_envelopes(void) {
 int main(void) {
   check_adverts();
   check_channel();
+  check_configured_channels();
   check_envelopes();
   puts("MeshCore packet checks passed");
   return 0;

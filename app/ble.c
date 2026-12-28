@@ -63,6 +63,7 @@ struct MeshBle {
   BleCommand command;
   void *context;
   atomic_bool connected;
+  atomic_bool notify;
   atomic_uint session;
   uint8_t tx_data[BleMaxFrame];
   uint16_t tx_length;
@@ -82,6 +83,7 @@ static const uint8_t nus_tx_uuid[16] = {
 };
 
 static void mark_disconnected(MeshBle *b) {
+  b->notify = false;
   if (atomic_exchange(&b->connected, false)) {
     ++b->session;
     furi_event_flag_set(b->events, BleReset);
@@ -151,9 +153,11 @@ static BleEventAckStatus ble_event(void *event, void *context) {
   }
   // Core2 owns the CCCD, including restoring a bonded client's subscription.
   if (mod->Attr_Handle == p->tx.handle + 2) {
-    if (length == 2 && length <= available)
+    if (length == 2 && length <= available) {
+      b->notify = (mod->Attr_Data[0] & 1) != 0;
       FURI_LOG_D("MeshBle", "Notifications %s",
-                 mod->Attr_Data[0] & 1 ? "enabled" : "disabled");
+                 b->notify ? "enabled" : "disabled");
+    }
     return BleEventAckFlowEnable;
   }
   return BleEventNotAck;
@@ -241,10 +245,12 @@ static void profile_get_config(GapConfig *config,
   // profile. The public address is still derived from this device.
   config->mac_address[0] ^= 0x80;
 
-  // Legacy advertising must fit flags, TX power, the 128-bit NUS UUID
-  // and this name. The full node name is sent separately in SELF_INFO.
+  // Leave room in the legacy advertising packet for flags, TX power and NUS.
+  // This hardware-derived label is independent of the MeshCore node name.
   config->adv_name[0] = AD_TYPE_COMPLETE_LOCAL_NAME;
-  memcpy(config->adv_name + 1, "MC-FZ", sizeof("MC-FZ"));
+  memcpy(config->adv_name + 1, "MC-", 3);
+  const char *name = furi_hal_version_get_name_ptr();
+  strlcpy(config->adv_name + 4, name ? name : "FZ", 3);
 }
 
 static const FuriHalBleProfileTemplate ble_profile_template = {
@@ -268,6 +274,7 @@ bool ble_start(MeshBle *b, FuriEventFlag *events, BleCommand command,
   b->command = command;
   b->context = context;
   b->connected = false;
+  b->notify = false;
   b->session = 1;
   if (!furi_hal_bt_is_gatt_gap_supported())
     return false;
@@ -308,6 +315,7 @@ void ble_stop(MeshBle *b) {
   }
   b->profile = NULL;
   b->connected = false;
+  b->notify = false;
 }
 
 void ble_poll(MeshBle *b, uint32_t flags) {
@@ -334,7 +342,8 @@ bool ble_send(MeshBle *b, const uint8_t *data, size_t length) {
   // ble_gatt_characteristic_update returns true on failure.
   bool ok = !ble_gatt_characteristic_update(b->profile->service,
                                             &b->profile->tx, NULL);
-  FURI_LOG_D("MeshBle", "TX reply %u (%u B): %s", data[0], (unsigned)length,
+  FURI_LOG_D("MeshBle", "TX reply %u (%u B) connected=%d notify=%d: %s",
+             data[0], (unsigned)length, (int)b->connected, (int)b->notify,
              ok ? "queued" : "controller rejected");
   return ok;
 }
