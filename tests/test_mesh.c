@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "../app/discovery.h"
 #include "../app/mesh/packet.h"
 #include "mesh_vectors.h"
 #include <assert.h>
@@ -290,6 +291,11 @@ static void check_envelopes(void) {
 }
 
 int main(void) {
+  DiscoveryLimit limit = {0};
+  for (unsigned i = 0; i < DiscoveryBurst; ++i)
+    assert(discovery_allow(&limit, UINT32_MAX - 100, 60000));
+  assert(!discovery_allow(&limit, 59898, 60000));
+  assert(discovery_allow(&limit, 59899, 60000));
   check_adverts();
   check_channel();
   check_configured_channels();

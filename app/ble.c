@@ -58,6 +58,9 @@ typedef struct {
 struct MeshBle {
   Bt *bt;
   MeshBleProfile *profile;
+  FuriMutex *profile_mutex;
+  atomic_uint rx_handle;
+  atomic_uint tx_handle;
   FuriEventFlag *events;
   FuriMessageQueue *rx;
   BleCommand command;
@@ -65,8 +68,6 @@ struct MeshBle {
   atomic_bool connected;
   atomic_bool notify;
   atomic_uint session;
-  uint8_t tx_data[BleMaxFrame];
-  uint16_t tx_length;
 };
 
 static const uint8_t nus_service_uuid[16] = {
@@ -92,13 +93,13 @@ static void mark_disconnected(MeshBle *b) {
 
 static bool tx_data_callback(const void *context, const uint8_t **data,
                              uint16_t *length) {
-  MeshBle *b = (MeshBle *)context;
   if (!data) {
     *length = BleMaxFrame;
     return false;
   }
-  *data = b->tx_data;
-  *length = b->tx_length;
+  const BlePacket *packet = context;
+  *data = packet->data;
+  *length = packet->length;
   return false;
 }
 
@@ -135,11 +136,10 @@ static BleEventAckStatus ble_event(void *event, void *context) {
     return BleEventNotAck;
   aci_gatt_attribute_modified_event_rp0 *mod =
       (aci_gatt_attribute_modified_event_rp0 *)aci->data;
-  MeshBleProfile *p = b->profile;
   size_t length = mod->Attr_Data_Length;
   size_t available = pckt->plen - 2 -
                      offsetof(aci_gatt_attribute_modified_event_rp0, Attr_Data);
-  if (mod->Attr_Handle == p->rx.handle + 1) {
+  if (mod->Attr_Handle == atomic_load(&b->rx_handle) + 1) {
     if (length && length <= BleMaxFrame && length <= available &&
         !mod->Offset) {
       FURI_LOG_D("MeshBle", "RX command %u (%u B)", mod->Attr_Data[0],
@@ -152,7 +152,7 @@ static BleEventAckStatus ble_event(void *event, void *context) {
     return BleEventAckFlowEnable;
   }
   // Core2 owns the CCCD, including restoring a bonded client's subscription.
-  if (mod->Attr_Handle == p->tx.handle + 2) {
+  if (mod->Attr_Handle == atomic_load(&b->tx_handle) + 2) {
     if (length == 2 && length <= available) {
       b->notify = (mod->Attr_Data[0] & 1) != 0;
       FURI_LOG_D("MeshBle", "Notifications %s",
@@ -171,13 +171,11 @@ static FuriHalBleProfileBase *profile_start(FuriHalBleProfileParams params) {
   memset(p, 0, sizeof(*p));
   p->base.config = &ble_profile_template;
   p->owner = b;
-  b->profile = p;
 
   Service_UUID_t service = {0};
   memcpy(service.Service_UUID_128, nus_service_uuid, sizeof(nus_service_uuid));
   if (!ble_gatt_service_add(UUID_TYPE_128, &service, PRIMARY_SERVICE, 8,
                             &p->service)) {
-    b->profile = NULL;
     free(p);
     return NULL;
   }
@@ -198,7 +196,7 @@ static FuriHalBleProfileBase *profile_start(FuriHalBleProfileParams params) {
   tx.name = "TX";
   tx.data_prop_type = FlipperGattCharacteristicDataCallback;
   tx.data.callback.fn = tx_data_callback;
-  tx.data.callback.context = b;
+  tx.data.callback.context = NULL;
   memcpy(tx.uuid.Char_UUID_128, nus_tx_uuid, sizeof(nus_tx_uuid));
   tx.uuid_type = UUID_TYPE_128;
   tx.char_properties = CHAR_PROP_READ | CHAR_PROP_NOTIFY;
@@ -211,7 +209,12 @@ static FuriHalBleProfileBase *profile_start(FuriHalBleProfileParams params) {
   tx.is_variable = CHAR_VALUE_LEN_VARIABLE;
   ble_gatt_characteristic_init(p->service, &tx, &p->tx);
 
+  atomic_store(&b->rx_handle, p->rx.handle);
+  atomic_store(&b->tx_handle, p->tx.handle);
   p->event_handler = ble_event_dispatcher_register_svc_handler(ble_event, b);
+  furi_check(furi_mutex_acquire(b->profile_mutex, FuriWaitForever) == FuriStatusOk);
+  b->profile = p;
+  furi_check(furi_mutex_release(b->profile_mutex) == FuriStatusOk);
   return &p->base;
 }
 
@@ -220,8 +223,10 @@ static void profile_stop(FuriHalBleProfileBase *profile) {
   if (!p)
     return;
   MeshBle *b = p->owner;
-  if (b && b->profile == p)
+  furi_check(furi_mutex_acquire(b->profile_mutex, FuriWaitForever) == FuriStatusOk);
+  if (b->profile == p)
     b->profile = NULL;
+  furi_check(furi_mutex_release(b->profile_mutex) == FuriStatusOk);
   if (p->event_handler)
     ble_event_dispatcher_unregister_svc_handler(p->event_handler);
   ble_gatt_characteristic_delete(p->service, &p->tx);
@@ -266,7 +271,12 @@ static const FuriHalBleProfileTemplate ble_profile_template = {
 MeshBle *ble_alloc(void) {
   MeshBle *b = malloc(sizeof(*b));
   memset(b, 0, sizeof(*b));
-  b->session = 1;
+  b->profile_mutex = furi_mutex_alloc(FuriMutexTypeNormal);
+  atomic_init(&b->rx_handle, 0);
+  atomic_init(&b->tx_handle, 0);
+  atomic_init(&b->connected, false);
+  atomic_init(&b->notify, false);
+  atomic_init(&b->session, 1);
   return b;
 }
 
@@ -317,7 +327,6 @@ void ble_stop(MeshBle *b) {
     furi_message_queue_free(b->rx);
     b->rx = NULL;
   }
-  b->profile = NULL;
   b->connected = false;
   b->notify = false;
 }
@@ -339,13 +348,19 @@ void ble_poll(MeshBle *b, uint32_t flags) {
 }
 
 bool ble_send(MeshBle *b, const uint8_t *data, size_t length) {
-  if (!b->profile || !b->connected || !length || length > BleMaxFrame)
+  if (!length || length > BleMaxFrame)
     return false;
-  memcpy(b->tx_data, data, length);
-  b->tx_length = length;
-  // ble_gatt_characteristic_update returns true on failure.
-  bool ok = !ble_gatt_characteristic_update(b->profile->service,
-                                            &b->profile->tx, NULL);
+  BlePacket packet = {.length = length};
+  memcpy(packet.data, data, length);
+  furi_check(furi_mutex_acquire(b->profile_mutex, FuriWaitForever) == FuriStatusOk);
+  bool ok = false;
+  if (b->profile && b->connected) {
+    // The SDK consumes the callback data synchronously during this call.
+    // ble_gatt_characteristic_update returns true on failure.
+    ok = !ble_gatt_characteristic_update(b->profile->service,
+                                         &b->profile->tx, &packet);
+  }
+  furi_check(furi_mutex_release(b->profile_mutex) == FuriStatusOk);
   FURI_LOG_D("MeshBle", "TX reply %u (%u B) connected=%d notify=%d: %s",
              data[0], (unsigned)length, (int)b->connected, (int)b->notify,
              ok ? "queued" : "controller rejected");
@@ -359,5 +374,6 @@ void ble_free(MeshBle *b) {
   if (!b)
     return;
   ble_stop(b);
+  furi_mutex_free(b->profile_mutex);
   free(b);
 }

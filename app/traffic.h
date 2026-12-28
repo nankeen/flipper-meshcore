@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define TRAFFIC_DIR "/ext/apps_data/meshcore_rx"
+#define TRAFFIC_DIR "/ext/apps_data/meshcore_companion"
 #define TRAFFIC_HISTORY 8
 
 typedef struct Traffic Traffic;

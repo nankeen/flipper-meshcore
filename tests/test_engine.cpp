@@ -16,7 +16,7 @@ struct Endpoint {
   size_t size;
   unsigned delivered, groups, completed, failed, acks;
   uint32_t ack, group_timestamp;
-  bool on;
+  bool on, reject_send;
 };
 
 static uint32_t ms(void *p) { return static_cast<Endpoint *>(p)->now; }
@@ -27,6 +27,8 @@ static void random_bytes(void *, uint8_t *data, size_t len) {
 static bool send(void *p, const uint8_t *data, size_t len, bool) {
   auto &e = *static_cast<Endpoint *>(p);
   assert(e.on && !e.size && len <= sizeof(e.raw));
+  if (e.reject_send)
+    return false;
   memcpy(e.raw, data, len);
   e.size = len;
   return true;
@@ -164,6 +166,24 @@ int main() {
   engine_tx_result(a.engine, true);
   engine_loop(a.engine);
   assert(a.completed == 5 && a.groups == 1);
+
+  // A radio handoff failure releases the packet and allows a later request.
+  Endpoint c{};
+  c.on = true;
+  c.reject_send = true;
+  c.engine = engine_alloc(sa, &hooks, &c);
+  assert(c.engine);
+  assert(engine_advert(c.engine, app, size));
+  engine_loop(c.engine);
+  assert(c.failed == 1 && !c.completed && !c.size);
+  c.reject_send = false;
+  assert(engine_advert(c.engine, app, size));
+  engine_loop(c.engine);
+  assert(c.size);
+  engine_tx_result(c.engine, true);
+  assert(c.completed == 1 && c.failed == 1);
+  engine_free(c.engine);
+
   engine_free(a.engine);
   engine_free(b.engine);
   puts("Engine: TX toggle, stock-radio bridge, flood DM, path return, routed "

@@ -15,7 +15,8 @@ typedef struct {
     int32_t period_q8, phase_q8;
     uint32_t wrap_width;
     int32_t wrap_q8;
-    uint8_t shift, column, words[8];
+    uint16_t shift;
+    uint8_t column, words[8];
     uint16_t nibbles;
     uint8_t length, coding_rate; // bytes excluding CRC, and denominator (5..8)
     uint8_t data[255 + 2];

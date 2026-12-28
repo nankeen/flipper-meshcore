@@ -32,6 +32,7 @@ static CdcCallbacks callbacks = {
 };
 
 bool serial_start(MeshSerial *s, FuriEventFlag *events) {
+  atomic_init(&s->generation, 0);
   s->events = events;
   s->previous = furi_hal_usb_get_config();
   // Do not displace an active USB app or bypass a firmware USB lock.

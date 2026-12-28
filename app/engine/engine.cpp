@@ -350,6 +350,11 @@ struct Engine final : Platform, Bridge, Pool, Seen, mesh::Mesh {
       sendFlood(packet);
     else
       sendZeroHop(packet);
+    // The vendor send methods release rejected packets synchronously.
+    if (Pool::find(packet)->state == Free) {
+      app_packet = nullptr;
+      return false;
+    }
     return true;
   }
   bool available() const { return !app_packet && io.tx_enabled(ctx); }

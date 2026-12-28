@@ -13,7 +13,9 @@ A MeshCore companion for the Flipper Zero using its stock CC1101 radio, with USB
 - MeshCore companion over USB-C serial and BLE Nordic UART Service.
 - RX defaults to the UK/EU narrow profile (869.618 MHz, SF8, 62.5 kHz); US SF7 receive is also supported.
 - 40 channel slots, including `Public` (slot 0) and `#test` (slot 1).
-- 100-contact file-backed index stored on SD.
+- 100-contact file-backed index stored on SD. Unsolicited new-contact discovery
+  is limited to eight adverts per minute; known-contact updates and manual imports
+  are not limited.
 - 24-message persistent offline inbox.
 - Upstream MeshCore routing engine for adverts, channel messages, direct messages, path discovery, and acknowledgements.
 - No repeater forwarding and no native LoRa transmit backend.

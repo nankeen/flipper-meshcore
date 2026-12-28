@@ -47,6 +47,23 @@ int main(void) {
     assert(p.timestamp == UINT32_MAX && !strcmp(p.text, name));
   }
   static const uint8_t location[8] = {1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff};
+  static const char *invalid_names[] = {
+      "\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80"
+      "\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80",
+      "\xc0\x80", "\xe0\x80\x80", "\xed\xa0\x80",
+      "\xf0\x80\x80\x80", "\xf4\x90\x80\x80", "\xf5\x80\x80\x80",
+      "\xc3", "\xe2\x82", "\xf0\x9f\x92", "\xc3" "A",
+  };
+  for (size_t i = 0; i < sizeof(invalid_names) / sizeof(invalid_names[0]); ++i) {
+    assert(!mesh_advert_packet(out, seed, key, 1, invalid_names[i], NULL));
+    assert(!mesh_advert_packet(out, seed, key, 1, invalid_names[i], location));
+  }
+  n = mesh_advert_packet(out, seed, key, 1,
+                         "012345678901234567890\xc3\xa9!", location);
+  MeshPacket boundary;
+  mesh_parse(&boundary, out, n);
+  assert(boundary.verified && !strcmp(boundary.text,
+                                      "012345678901234567890\xc3\xa9"));
   // The 23-byte allowance would split the UTF-8 name at the accent.
   n = mesh_advert_packet(out, seed, key, 1, "0123456789012345678901\xc3\xa9!",
                          location);

@@ -1,8 +1,8 @@
 App(
-    appid="meshcore_rx",
-    name="MeshCore RX",
+    appid="meshcore_companion",
+    name="MeshCore Companion",
     apptype=FlipperAppType.EXTERNAL,
-    entry_point="meshcore_rx_app",
+    entry_point="meshcore_companion_app",
     requires=["gui"],
     stack_size=4096,
     fap_version="0.7.1",

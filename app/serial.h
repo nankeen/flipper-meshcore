@@ -2,6 +2,7 @@
 #pragma once
 #include <furi.h>
 #include <furi_hal.h>
+#include <stdatomic.h>
 
 // CDC0 remains reserved for the normal Flipper CLI/RPC service.
 enum {
@@ -14,7 +15,7 @@ enum {
 typedef struct {
   FuriEventFlag *events;
   FuriHalUsbInterface *previous;
-  volatile uint32_t generation;
+  atomic_uint generation;
   uint32_t session, last_tick;
   uint16_t used, length;
   uint8_t state;

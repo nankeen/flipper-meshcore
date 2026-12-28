@@ -3,6 +3,7 @@
 // is the only writer of the contact list, offline queue and protocol session.
 #include "companion.h"
 #include "bench.h"
+#include "discovery.h"
 #include "engine/engine.h"
 #include "inbox.h"
 #include "mesh/channel.h"
@@ -69,6 +70,7 @@ struct Companion {
   uint32_t lastmod;
   unsigned inbox_count;
   bool inbox_ready;
+  DiscoveryLimit discovery;
   uint8_t delivered_dm[InboxLimit][8];
   uint8_t delivered_count, delivered_head;
 };
@@ -214,6 +216,9 @@ static uint8_t learn(Companion *c, const MeshPacket *p, uint32_t received,
     return Illegal;
   int index = find(c, p->key);
   bool fresh = index < 0;
+  if (fresh && notify &&
+      !discovery_allow(&c->discovery, furi_get_tick(), furi_ms_to_ticks(60000)))
+    return 0;
   if (fresh && notify && c->manual_contacts) {
     Contact discovered;
     contact_from_advert(&discovered, p, received);
@@ -285,7 +290,10 @@ void companion_receive(Companion *c, MeshPacket *p, const uint8_t *data,
   mesh_parse_channels(p, data, len, c->channels, MaxChannels);
   if (c->status == NoIdentity)
     return;
-  engine_rx(c->engine, data, len);
+  // The companion handles adverts; the engine has no advert callback and
+  // forwarding is disabled, so processing them there only repeats verification.
+  if (p->type != 4)
+    engine_rx(c->engine, data, len);
   if (p->verified)
     learn(c, p, received, true);
 }
@@ -474,6 +482,8 @@ static bool engine_enabled(void *context) {
 static bool engine_send(void *context, const uint8_t *bytes, size_t len,
                         bool app) {
   Companion *c = context;
+  if (!bytes || !len || len > sizeof(((RadioRequest *)0)->bytes))
+    return false;
   RadioRequest r = {.app = app,
                     .tx_power = c->tx_power,
                     .size = len,

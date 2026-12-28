@@ -236,7 +236,7 @@ static const char *test_tx(App *app, ViewPort *view, uint32_t *last_tx) {
   return result;
 }
 
-int32_t meshcore_rx_app(void *args) {
+int32_t meshcore_companion_app(void *args) {
   UNUSED(args);
   subghz_devices_init();
   const SubGhzDevice *radio =
