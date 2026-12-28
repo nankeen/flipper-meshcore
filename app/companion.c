@@ -27,18 +27,28 @@ enum {
 enum { Unsupported = 1, NotFound, Full, BadState, FileError, Illegal };
 enum { Starting, Ready, Active, NoUsb, NoIdentity };
 typedef struct {
-  uint8_t key[32], type;
+  uint8_t key[32], type, flags, path_len, path[64];
   char name[32];
   uint32_t timestamp, latitude, longitude, modified;
 } Contact;
 typedef struct {
   uint32_t modified; // Zero marks an empty slot.
   uint8_t prefix[6];
+  bool damaged;
 } ContactIndexEntry;
 typedef struct {
   uint32_t modified;
   uint8_t size, data[134];
 } Advert;
+
+// Two independently committed generations per slot. Legacy advert files are
+// never overwritten; a tombstone prevents them reappearing after removal.
+typedef struct {
+  uint32_t generation;
+  uint8_t active;
+  Contact contact;
+  Advert advert;
+} ContactRecord;
 typedef struct {
   uint32_t tag, since, generation;
   bool active;
@@ -117,6 +127,8 @@ static void contact_path(char path[64], unsigned i) {
 }
 static void contact_from_advert(Contact *ct, const MeshPacket *p,
                                 uint32_t modified) {
+  memset(ct, 0, sizeof(*ct));
+  ct->path_len = 0xff;
   memcpy(ct->key, p->key, 32);
   ct->type = p->advert_type;
   memcpy(ct->name, p->text, sizeof(ct->name));
@@ -135,23 +147,132 @@ static void index_contact(Companion *c, unsigned i, const uint8_t key[32],
     c->lastmod = modified;
 }
 
-static bool load_advert(unsigned index, Advert *a);
-static bool load_contact(unsigned index, Contact *ct);
+static void contact_generation_path(char path[64], unsigned index,
+                                    unsigned copy) {
+  snprintf(path, 64, TRAFFIC_DIR "/contact%02u.%c", index, 'a' + copy);
+}
+
+// Missing and unreadable are deliberately distinct: an unknown version or a
+// failed read must never cause a slot to be reused or an old advert
+// resurrected.
+static int contact_file_state(const Companion *c, const char *path) {
+  FS_Error error = storage_common_stat(c->storage, path, NULL);
+  return error == FSE_OK ? 1 : error == FSE_NOT_EXIST ? 0 : -1;
+}
+
+static bool read_contact_record(const Companion *c, unsigned index,
+                                ContactRecord *record) {
+  ContactRecord candidate;
+  bool have = false;
+  memset(record, 0, sizeof(*record));
+  for (unsigned copy = 0; copy < 2; ++copy) {
+    char path[64];
+    contact_generation_path(path, index, copy);
+    int state = contact_file_state(c, path);
+    if (state < 0)
+      return false;
+    if (!state)
+      continue;
+    if (!saved_struct_load(path, &candidate, sizeof(candidate), 0x48, 1) ||
+        !candidate.generation || candidate.active > 1 ||
+        (candidate.active && !candidate.contact.modified))
+      return false;
+    if (!have || candidate.generation > record->generation) {
+      *record = candidate;
+      have = true;
+    } else if (candidate.generation == record->generation) {
+      return false;
+    }
+  }
+  if (have)
+    return true;
+
+  char path[64];
+  contact_path(path, index);
+  int state = contact_file_state(c, path);
+  if (state <= 0)
+    return state == 0;
+  Advert advert;
+  if (!saved_struct_load(path, &advert, sizeof(advert), 0x41, 1) ||
+      advert.size < 103 || advert.size > sizeof(advert.data) ||
+      !advert.modified || advert.data[0] != 0x12 || advert.data[1] != 0)
+    return false;
+  MeshPacket packet;
+  mesh_parse(&packet, advert.data, advert.size);
+  if (!packet.verified)
+    return false;
+  record->active = 1;
+  record->advert = advert;
+  contact_from_advert(&record->contact, &packet, advert.modified);
+  return true;
+}
+
+static bool write_contact_record(const Companion *c, unsigned index,
+                                 ContactRecord *record) {
+  ContactRecord current, other;
+  if (!read_contact_record(c, index, &current) ||
+      current.generation == UINT32_MAX)
+    return false;
+  unsigned target = 0;
+  char path[64];
+  contact_generation_path(path, index, 0);
+  int state = contact_file_state(c, path);
+  if (state < 0)
+    return false;
+  if (state) {
+    if (!saved_struct_load(path, &other, sizeof(other), 0x48, 1))
+      return false;
+    if (other.generation == current.generation)
+      target = 1;
+  }
+  contact_generation_path(path, index, target);
+  record->generation = current.generation + 1;
+  return saved_struct_save(path, record, sizeof(*record), 0x48, 1);
+}
+
+static bool load_contact(const Companion *c, unsigned index, Contact *ct) {
+  ContactRecord record;
+  if (!read_contact_record(c, index, &record) || !record.active)
+    return false;
+  *ct = record.contact;
+  return true;
+}
+
+static void contacts_index_load(Companion *c) {
+  for (unsigned i = 0; i < MaxContacts; ++i) {
+    ContactRecord record;
+    if (!read_contact_record(c, i, &record)) {
+      // Reserve unreadable slots; a later write must not destroy their data.
+      c->contact_index[i].modified = UINT32_MAX;
+      c->contact_index[i].damaged = true;
+    } else if (record.active) {
+      // Keep the legacy advert untouched until its versioned copy is committed.
+      if (!record.generation && !write_contact_record(c, i, &record))
+        FURI_LOG_W("MeshContact", "Legacy migration failed for slot %u", i);
+      index_contact(c, i, record.contact.key, record.contact.modified);
+    }
+  }
+}
 
 static int find(const Companion *c, const uint8_t *key) {
+  bool unreadable = false;
   for (int i = 0; i < MaxContacts; ++i) {
     const ContactIndexEntry *entry = &c->contact_index[i];
     if (!key) {
       if (!entry->modified)
         return i;
+    } else if (entry->damaged) {
+      unreadable = true;
     } else if (entry->modified &&
                !memcmp(key, entry->prefix, sizeof(entry->prefix))) {
-      Advert advert;
-      if (load_advert(i, &advert) && !memcmp(key, advert.data + 2, 32))
+      Contact contact;
+      if (!load_contact(c, i, &contact))
+        unreadable = true;
+      else if (!memcmp(key, contact.key, 32))
         return i;
     }
   }
-  return -1;
+  return unreadable ? -2 : -1;
 }
 
 static void contact_frame(uint8_t buf[ContactSize], const Contact *ct,
@@ -160,7 +281,9 @@ static void contact_frame(uint8_t buf[ContactSize], const Contact *ct,
   buf[0] = code;
   memcpy(buf + 1, ct->key, 32);
   buf[33] = ct->type;
-  buf[35] = 0xff; // unknown outbound path, never fabricate a route
+  buf[34] = ct->flags;
+  buf[35] = ct->path_len;
+  memcpy(buf + 36, ct->path, 64);
   memcpy(buf + 100, ct->name, 32);
   put32(buf + 132, ct->timestamp);
   put32(buf + 136, ct->latitude);
@@ -201,7 +324,7 @@ static void list_contacts(Companion *c, uint32_t since) {
     if (c->contact_index[i].modified <= since)
       continue;
     Contact ct;
-    if (!load_contact(i, &ct))
+    if (!load_contact(c, i, &ct))
       return status(c, FileError);
     if (!contact_reply(c, &ct, 3))
       return;
@@ -215,6 +338,8 @@ static uint8_t learn(Companion *c, const MeshPacket *p, uint32_t received,
   if (!p->verified || !memcmp(p->key, c->node.key, 32))
     return Illegal;
   int index = find(c, p->key);
+  if (index == -2)
+    return FileError;
   bool fresh = index < 0;
   if (fresh && notify &&
       !discovery_allow(&c->discovery, furi_get_tick(), furi_ms_to_ticks(60000)))
@@ -232,57 +357,38 @@ static uint8_t learn(Companion *c, const MeshPacket *p, uint32_t received,
       push(c, 0x90);
     return Full;
   }
-  if (!fresh) {
-    Contact old;
-    if (load_contact(index, &old) && old.timestamp >= p->timestamp)
-      return 0;
-  }
-  Advert a = {.modified = received > c->lastmod ? received : c->lastmod + 1,
-              .size = p->advert_size + 2,
-              .data = {0x12, 0}};
-  memcpy(a.data + 2, p->advert, p->advert_size);
-  char path[64];
-  contact_path(path, index);
-  if (!saved_struct_save(path, &a, sizeof(a), 0x41, 1))
+  ContactRecord record;
+  if (!read_contact_record(c, index, &record))
     return FileError;
-  index_contact(c, index, p->key, a.modified);
+  if (!fresh && record.contact.timestamp >= p->timestamp)
+    return 0;
+  Contact updated;
+  uint32_t modified = received > c->lastmod ? received : c->lastmod + 1;
+  if (!modified)
+    return FileError;
+  contact_from_advert(&updated, p, modified);
+  if (!fresh) {
+    updated.flags = record.contact.flags;
+    updated.path_len = record.contact.path_len;
+    memcpy(updated.path, record.contact.path, sizeof(updated.path));
+  }
+  record.active = 1;
+  record.contact = updated;
+  memset(&record.advert, 0, sizeof(record.advert));
+  record.advert.modified = modified;
+  record.advert.size = p->advert_size + 2;
+  record.advert.data[0] = 0x12;
+  memcpy(record.advert.data + 2, p->advert, p->advert_size);
+  if (!write_contact_record(c, index, &record))
+    return FileError;
+  index_contact(c, index, p->key, modified);
   if (notify) {
-    if (fresh) {
-      Contact discovered;
-      contact_from_advert(&discovered, p, a.modified);
-      broadcast_contact(c, &discovered, 0x8a);
-    } else {
+    if (fresh)
+      broadcast_contact(c, &updated, 0x8a);
+    else
       broadcast_advert(c, p->key);
-    }
   }
   return 0;
-}
-static bool load_advert(unsigned index, Advert *a) {
-  char path[64];
-  contact_path(path, index);
-  return saved_struct_load(path, a, sizeof(*a), 0x41, 1) && a->size >= 103 &&
-         a->size <= sizeof(a->data) && a->modified && a->data[0] == 0x12 &&
-         a->data[1] == 0;
-}
-static bool load_contact(unsigned index, Contact *ct) {
-  Advert a;
-  if (!load_advert(index, &a))
-    return false;
-  MeshPacket p;
-  mesh_parse(&p, a.data, a.size);
-  if (!p.verified)
-    return false;
-  contact_from_advert(ct, &p, a.modified);
-  return true;
-}
-static void contacts_index_load(Companion *c) {
-  // The per-contact records are authoritative. Rebuild the small prefix
-  // index instead of trusting a second, independently written snapshot.
-  for (unsigned i = 0; i < MaxContacts; ++i) {
-    Advert a;
-    if (load_advert(i, &a))
-      index_contact(c, i, a.data + 2, a.modified);
-  }
 }
 
 void companion_receive(Companion *c, MeshPacket *p, const uint8_t *data,
@@ -357,7 +463,7 @@ static bool engine_peer(void *context, unsigned slot, uint8_t hash,
   if (!entry->modified || entry->prefix[0] != hash)
     return false;
   Contact contact;
-  if (!load_contact(slot, &contact) ||
+  if (!load_contact(c, slot, &contact) ||
       memcmp(entry->prefix, contact.key, sizeof(entry->prefix)))
     return false;
   memcpy(key, contact.key, 32);
@@ -596,7 +702,7 @@ static void submit(Companion *c, const uint8_t *cmd, size_t len) {
     if (peer < 0)
       return status(c, NotFound);
     Contact contact;
-    if (!load_contact(peer, &contact) || memcmp(contact.key, cmd + 7, 6))
+    if (!load_contact(c, peer, &contact) || memcmp(contact.key, cmd + 7, 6))
       return status(c, FileError);
     queued =
         engine_direct(c->engine, contact.key, get32(cmd + 3), cmd[2], cmd + 13,
@@ -721,6 +827,52 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
     memcpy(c->name, buf, 32);
     return status(c, 0);
   }
+  case 9: { // ADD_UPDATE_CONTACT, with optional upstream last-modified time.
+    if ((len != 144 && len != 148) ||
+        (cmd[35] != 0xff &&
+         ((cmd[35] >> 6) == 3 || (cmd[35] & 63) * ((cmd[35] >> 6) + 1) > 64)) ||
+        !location_valid(cmd + 136))
+      break;
+    static const uint8_t zero_key[32] = {0};
+    if (!memcmp(cmd + 1, zero_key, 32) || !memcmp(cmd + 1, c->node.key, 32))
+      break;
+    int index = find(c, cmd + 1);
+    if (index == -2)
+      return status(c, FileError);
+    if (index < 0)
+      index = find(c, NULL);
+    if (index < 0)
+      return status(c, Full);
+    ContactRecord record;
+    if (!read_contact_record(c, index, &record))
+      return status(c, FileError);
+    uint32_t modified = companion_time(c);
+    if (len == 148 && get32(cmd + 144) > modified)
+      modified = get32(cmd + 144);
+    if (modified <= c->lastmod)
+      modified = c->lastmod + 1;
+    if (!modified)
+      return status(c, FileError);
+    if (!record.active)
+      memset(&record.advert, 0, sizeof(record.advert));
+    record.active = 1;
+    Contact *ct = &record.contact;
+    memcpy(ct->key, cmd + 1, 32);
+    ct->type = cmd[33];
+    ct->flags = cmd[34];
+    ct->path_len = cmd[35];
+    memcpy(ct->path, cmd + 36, 64);
+    memcpy(ct->name, cmd + 100, 32);
+    ct->name[31] = '\0';
+    ct->timestamp = get32(cmd + 132);
+    ct->latitude = get32(cmd + 136);
+    ct->longitude = get32(cmd + 140);
+    ct->modified = modified;
+    if (!write_contact_record(c, index, &record))
+      return status(c, FileError);
+    index_contact(c, index, ct->key, modified);
+    return status(c, 0);
+  }
   case 10:
     next_message(c);
     return;
@@ -769,19 +921,21 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
       break;
     int i = find(c, cmd + 1);
     if (i < 0)
-      return status(c, NotFound);
+      return status(c, i == -2 ? FileError : NotFound);
     if (cmd[0] == 30) {
       Contact ct;
-      if (!load_contact(i, &ct))
+      if (!load_contact(c, i, &ct))
         return status(c, FileError);
       contact_reply(c, &ct, 3);
       return;
     }
-    char path[64];
-    contact_path(path, i);
-    if (storage_common_remove(c->storage, path) != FSE_OK)
+    ContactRecord record;
+    if (!read_contact_record(c, i, &record))
       return status(c, FileError);
-    c->contact_index[i].modified = 0;
+    record.active = 0;
+    if (!write_contact_record(c, i, &record))
+      return status(c, FileError);
+    memset(&c->contact_index[i], 0, sizeof(c->contact_index[i]));
     return status(c, 0);
   }
   case 17: {
@@ -795,12 +949,15 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
     } else if (len == 33) {
       int i = find(c, cmd + 1);
       if (i < 0)
-        return status(c, NotFound);
-      Advert a;
-      if (!load_advert(i, &a))
+        return status(c, i == -2 ? FileError : NotFound);
+      ContactRecord record;
+      if (!read_contact_record(c, i, &record) || !record.active)
         return status(c, FileError);
-      memcpy(buf + 1, a.data, a.size);
-      reply(c, buf, a.size + 1);
+      if (record.advert.size < 103 ||
+          record.advert.size > sizeof(record.advert.data))
+        return status(c, NotFound);
+      memcpy(buf + 1, record.advert.data, record.advert.size);
+      reply(c, buf, record.advert.size + 1);
     } else
       break;
     return;
