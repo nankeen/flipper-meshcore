@@ -196,10 +196,10 @@ static void check_configured_channels(void) {
                                           0xd7, 0x08, 0xe9, 0x0a, 0xfb, 0x0c,
                                           0x1d, 0x2e, 0x3f, 0x0b};
   static const uint8_t private_frame[] = {
-      0x16, 0x00, 0xd9, 0xc4, 0x2a, 0x17, 0x3f, 0xad, 0xdb, 0xb9, 0x46, 0xfb,
-      0x26, 0xa8, 0x43, 0xfa, 0x24, 0x94, 0x0c, 0xd2, 0xa4, 0xc4, 0x78, 0xb0,
-      0x24, 0x50, 0x04, 0xbe, 0x9c, 0xc0, 0x9c, 0x71, 0x01, 0x5a, 0x84, 0xe1,
-      0x2d,
+      0x16, 0x00, 0xd9, 0xc4, 0x2a, 0x17, 0x3f, 0xad, 0xdb, 0xb9,
+      0x46, 0xfb, 0x26, 0xa8, 0x43, 0xfa, 0x24, 0x94, 0x0c, 0xd2,
+      0xa4, 0xc4, 0x78, 0xb0, 0x24, 0x50, 0x04, 0xbe, 0x9c, 0xc0,
+      0x9c, 0x71, 0x01, 0x5a, 0x84, 0xe1, 0x2d,
   };
   // A valid frame under an all-zero PSK must not open through a disabled slot.
   static const uint8_t zero_key[16] = {0};
@@ -218,10 +218,12 @@ static void check_configured_channels(void) {
   MeshPacket p;
   mesh_parse_channels(&p, test_channel, sizeof(test_channel), slots, 4);
   assert(p.channel_mac && !p.verified && p.channel == 0 &&
-         p.timestamp == 1700000001 && !strcmp(p.text, "Ada: Hello from MeshCore"));
+         p.timestamp == 1700000001 &&
+         !strcmp(p.text, "Ada: Hello from MeshCore"));
   mesh_parse_channels(&p, other_channel, sizeof(other_channel), slots, 4);
   assert(p.channel_mac && !p.verified && p.channel == 2 &&
-         p.timestamp == 1700000001 && !strcmp(p.text, "Ada: Hello from MeshCore"));
+         p.timestamp == 1700000001 &&
+         !strcmp(p.text, "Ada: Hello from MeshCore"));
   mesh_parse_channels(&p, private_frame, sizeof(private_frame), slots, 4);
   assert(p.channel_mac && !p.verified && p.channel == 3 &&
          p.timestamp == 0x12345678 && !strcmp(p.text, "N: Private channel"));
@@ -274,11 +276,15 @@ static void check_envelopes(void) {
   mesh_parse(&p, frame, 66 + sizeof(test_tx) - 2);
   assert(p.channel_mac && p.hops == 32 && !strcmp(p.text, "FZ: Test"));
 
-  // Transport direct, one-byte hashes, three hops, 4-byte ACK.
+  // Transport direct, one-byte hashes, three hops, 4- and 6-byte ACK.
   static const uint8_t ack[] = {0x0f, 1, 2, 3, 4, 3, 5, 6, 7, 8, 9, 10, 11};
   mesh_parse(&p, ack, sizeof(ack));
   assert(p.type == 3 && p.hops == 3 && !strcmp(p.label, "ACK"));
   assert(!p.channel_mac && !p.verified && !p.text[0]);
+  static const uint8_t ack_extra[] = {0x0f, 1, 2, 3,  4,  3,  5, 6,
+                                      7,    8, 9, 10, 11, 12, 13};
+  mesh_parse(&p, ack_extra, sizeof(ack_extra));
+  assert(p.type == 3 && !strcmp(p.label, "ACK"));
   mesh_parse(&p, ack, sizeof(ack) - 1);
   assert(!strcmp(p.label, "Invalid"));
 }

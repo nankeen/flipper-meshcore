@@ -130,6 +130,7 @@ int main() {
   b.now += 200;
   a.now += 200;
   engine_loop(b.engine);
+  assert(b.size && (b.raw[0] & 3) == 1); // no route back: ACK must flood
   move(b, a);
   assert(a.acks == 2 && a.ack == expected && b.delivered == 2);
   assert(engine_group(a.engine, mesh_test_channel.key, mesh_test_channel.hash,

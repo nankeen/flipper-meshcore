@@ -337,7 +337,7 @@ struct Engine final : Platform, Bridge, Pool, Seen, mesh::Mesh {
       if (learned)
         sendDirect(answer, learned->path, learned->length, 100);
       else
-        sendZeroHop(answer, 100);
+        sendFlood(answer, 100);
     }
   }
   bool start(mesh::Packet *packet, const Route *path, bool flood) {

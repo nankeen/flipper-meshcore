@@ -170,7 +170,8 @@ void mesh_parse_channels(MeshPacket *out, const uint8_t *data, size_t len,
     }
     break;
   case 3:
-    if (n == 4)
+    // MeshCore sends a 4-byte tag, optionally followed by extra hash bytes.
+    if (n >= 4)
       out->label = "ACK";
     break;
   case 4:

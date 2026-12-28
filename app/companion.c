@@ -16,7 +16,13 @@
 #include <string.h>
 #include <toolbox/saved_struct.h>
 
-enum { MaxContacts = 100, ContactSize = 148, MaxLine = 159, MaxChannels = 40 };
+enum {
+  MaxContacts = 100,
+  ContactSize = 148,
+  MaxLine = 159,
+  MaxChannels = 40,
+  AckSlots = 8
+};
 enum { Unsupported = 1, NotFound, Full, BadState, FileError, Illegal };
 enum { Starting, Ready, Active, NoUsb, NoIdentity };
 typedef struct {
@@ -32,6 +38,10 @@ typedef struct {
   uint32_t modified;
   uint8_t size, data[134];
 } Advert;
+typedef struct {
+  uint32_t tag, since, generation;
+  bool active;
+} AckSlot;
 struct Companion {
   MeshSerial usb;
   MeshBle *ble;
@@ -52,10 +62,8 @@ struct Companion {
   atomic_bool usb_started, ble_started, ble_ready;
   bool sending, pending_ble, pending_direct, pending_flood, usb_ready;
   uint32_t pending_generation, pending_epoch, pending_tag;
-  struct {
-    uint32_t tag, since, generation;
-    bool active;
-  } ack[2];
+  AckSlot ack[2][AckSlots];
+  uint8_t ack_next[2];
   uint8_t origin;
   ContactIndexEntry contact_index[MaxContacts];
   uint32_t lastmod;
@@ -496,16 +504,25 @@ static void engine_ack(void *context, uint32_t tag) {
   Companion *c = context;
   uint32_t now = engine_ms(c);
   for (unsigned i = 0; i < 2; ++i) {
-    if (!c->ack[i].active || c->ack[i].tag != tag ||
-        c->ack[i].generation != session(c, i) || !attached(c, i) ||
-        now - c->ack[i].since > 15000)
+    if (!attached(c, i))
       continue;
-    c->ack[i].active = false;
-    uint8_t buf[9] = {0x82};
-    put32(buf + 1, tag);
-    put32(buf + 5, now - c->ack[i].since);
-    c->origin = i;
-    reply(c, buf, sizeof(buf));
+    uint32_t generation = session(c, i);
+    for (unsigned j = 0; j < AckSlots; ++j) {
+      AckSlot *ack = &c->ack[i][j];
+      if (!ack->active || ack->tag != tag || ack->generation != generation)
+        continue;
+      if (now - ack->since > 15000) {
+        ack->active = false;
+        continue;
+      }
+      ack->active = false;
+      uint8_t buf[9] = {0x82};
+      put32(buf + 1, tag);
+      put32(buf + 5, now - ack->since);
+      c->origin = i;
+      reply(c, buf, sizeof(buf));
+      return;
+    }
   }
 }
 
@@ -519,10 +536,12 @@ static void engine_sent(void *context, bool complete) {
   if (!complete || !c->pending_direct)
     return status(c, complete ? 0 : BadState);
   unsigned i = c->origin;
-  c->ack[i].tag = c->pending_tag;
-  c->ack[i].since = engine_ms(c);
-  c->ack[i].generation = c->pending_generation;
-  c->ack[i].active = true;
+  unsigned slot = c->ack_next[i];
+  c->ack_next[i] = (slot + 1) % AckSlots;
+  c->ack[i][slot].tag = c->pending_tag;
+  c->ack[i][slot].since = engine_ms(c);
+  c->ack[i][slot].generation = c->pending_generation;
+  c->ack[i][slot].active = true;
   uint8_t sent[10] = {6, c->pending_flood};
   put32(sent + 2, c->pending_tag);
   put32(sent + 6, 15000);
@@ -936,13 +955,15 @@ void companion_poll(Companion *c, uint32_t flags) {
   if (flags & SerialReset) {
     serial_reset(&c->usb);
     c->usb_started = false;
-    c->ack[0].active = false;
+    memset(c->ack[0], 0, sizeof(c->ack[0]));
+    c->ack_next[0] = 0;
     c->status = c->ble_started ? Active : Ready;
     c->version[0] = 0;
   }
   if (flags & BleReset) {
     c->ble_started = false;
-    c->ack[1].active = false;
+    memset(c->ack[1], 0, sizeof(c->ack[1]));
+    c->ack_next[1] = 0;
     c->status = c->usb_started ? Active : Ready;
     c->version[1] = 0;
   }
