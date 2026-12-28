@@ -28,6 +28,8 @@ typedef struct {
   FuriMutex *lock;
   Traffic *traffic;
   volatile bool overflow;
+  bool menu_open;
+  unsigned menu_selection;
   char lines[5][32];
 } App;
 
@@ -64,8 +66,71 @@ static void draw(Canvas *canvas, void *context) {
   canvas_clear(canvas);
   canvas_set_font(canvas, FontSecondary);
   furi_mutex_acquire(app->lock, FuriWaitForever);
-  for (unsigned i = 0; i < COUNT_OF(app->lines); ++i)
-    canvas_draw_str(canvas, 1, 10 + 13 * i, app->lines[i]);
+  if (app->menu_open) {
+    static const char *const items[] = {"Packet history", "Change band",
+                                        "TX on / off", "Diagnostics", "Close"};
+    canvas_draw_box(canvas, 0, 0, 128, 13);
+    canvas_set_color(canvas, ColorWhite);
+    canvas_set_font(canvas, FontPrimary);
+    canvas_draw_str(canvas, 6, 10, "MeshCore");
+    canvas_set_font(canvas, FontSecondary);
+    canvas_draw_str(canvas, 82, 10, "MENU");
+    canvas_set_color(canvas, ColorBlack);
+    unsigned first = app->menu_selection > 2 ? app->menu_selection - 2 : 0;
+    for (unsigned row = 0; row < 3; ++row) {
+      unsigned index = first + row;
+      unsigned y = 15 + row * 12;
+      if (index == app->menu_selection) {
+        canvas_draw_rbox(canvas, 2, y, 124, 11, 2);
+        canvas_set_color(canvas, ColorWhite);
+      }
+      if (index == 0) {
+        canvas_draw_frame(canvas, 7, y + 2, 7, 7);
+        canvas_draw_line(canvas, 9, y + 4, 12, y + 4);
+        canvas_draw_line(canvas, 9, y + 6, 12, y + 6);
+      } else if (index == 1) {
+        canvas_draw_line(canvas, 10, y + 2, 10, y + 8);
+        canvas_draw_line(canvas, 7, y + 3, 13, y + 3);
+        canvas_draw_dot(canvas, 8, y + 5);
+        canvas_draw_dot(canvas, 12, y + 5);
+      } else if (index == 2) {
+        canvas_draw_frame(canvas, 7, y + 3, 8, 5);
+        canvas_draw_line(canvas, 15, y + 4, 15, y + 6);
+      } else if (index == 3) {
+        canvas_draw_circle(canvas, 11, y + 5, 4);
+        canvas_draw_line(canvas, 11, y + 5, 13, y + 3);
+      } else {
+        canvas_draw_line(canvas, 8, y + 3, 13, y + 8);
+        canvas_draw_line(canvas, 13, y + 3, 8, y + 8);
+      }
+      canvas_draw_str(canvas, 20, y + 9, items[index]);
+      canvas_set_color(canvas, ColorBlack);
+    }
+    canvas_draw_line(canvas, 0, 52, 127, 52);
+    canvas_draw_rframe(canvas, 2, 54, 30, 10, 2);
+    canvas_draw_str(canvas, 7, 62, "Up");
+    canvas_draw_rframe(canvas, 34, 54, 37, 10, 2);
+    canvas_draw_str(canvas, 38, 62, "Down");
+    canvas_draw_rframe(canvas, 73, 54, 25, 10, 2);
+    canvas_draw_str(canvas, 78, 62, "OK");
+    canvas_draw_rframe(canvas, 100, 54, 27, 10, 2);
+    canvas_draw_str(canvas, 103, 62, "Back");
+  } else {
+    canvas_draw_box(canvas, 0, 0, 128, 12);
+    canvas_set_color(canvas, ColorWhite);
+    canvas_draw_str(canvas, 3, 9, app->lines[0]);
+    canvas_set_color(canvas, ColorBlack);
+    for (unsigned i = 1; i < COUNT_OF(app->lines); ++i) {
+      if (i == 4 && !strcmp(app->lines[i], "OK: enable  Back: off")) {
+        canvas_draw_rframe(canvas, 2, 53, 59, 11, 2);
+        canvas_draw_str(canvas, 6, 62, "OK: enable");
+        canvas_draw_rframe(canvas, 65, 53, 61, 11, 2);
+        canvas_draw_str(canvas, 69, 62, "Back: off");
+      } else {
+        canvas_draw_str(canvas, 3, 10 + 13 * i, app->lines[i]);
+      }
+    }
+  }
   furi_mutex_release(app->lock);
 }
 
@@ -177,7 +242,7 @@ static void update(App *app, const Stats *stats, const History *h, RxSf sf,
       snprintf(line[3], 32, "%d dBm CR4/%u %u hops", newest.rssi, newest.cr,
                newest.hops);
     else
-      snprintf(line[3], 32, "L/R band   OK bench");
+      snprintf(line[3], 32, "OK: menu   Up: history");
     snprintf(line[4], 32, "%s",
              sf != RxSf8                 ? "Up: log   RX only"
              : companion_tx_enabled(usb) ? "TX ON (bench) v: off"
@@ -273,8 +338,47 @@ int32_t meshcore_companion_app(void *args) {
                                paused ? furi_ms_to_ticks(25) : 0) ==
         FuriStatusOk) {
       InputKey key = event.key;
+      bool menu_action = false, menu_consumed = false;
       next_draw = furi_get_tick();
-      if (tx_warning) {
+      furi_mutex_acquire(app.lock, FuriWaitForever);
+      if (app.menu_open) {
+        menu_consumed = true;
+        if (event.type == InputTypeShort) {
+          if (key == InputKeyUp && app.menu_selection)
+            --app.menu_selection;
+          else if (key == InputKeyDown && app.menu_selection < 4)
+            ++app.menu_selection;
+          else if (key == InputKeyBack)
+            app.menu_open = false;
+          else if (key == InputKeyOk) {
+            static const InputKey actions[] = {InputKeyUp, InputKeyRight,
+                                               InputKeyDown, InputKeyOk};
+            unsigned selection = app.menu_selection;
+            app.menu_open = false;
+            if (selection < COUNT_OF(actions)) {
+              key = actions[selection];
+              menu_action = true;
+              menu_consumed = false;
+            }
+          }
+          view_port_update(view);
+        }
+      } else if (!paused && !history.open && !tx_warning &&
+                 event.type == InputTypeShort && key == InputKeyOk) {
+        app.menu_open = true;
+        app.menu_selection = 0;
+        menu_consumed = true;
+        view_port_update(view);
+      }
+      furi_mutex_release(app.lock);
+      if (menu_action && key == InputKeyDown && sf != RxSf8) {
+        notice = "TX unavailable on SF7";
+        notice_start = furi_get_tick();
+        menu_consumed = true;
+      }
+      if (menu_consumed) {
+        // Keep servicing the radio while the menu is open.
+      } else if (tx_warning) {
         if (event.type == InputTypeShort &&
             (key == InputKeyOk || key == InputKeyBack)) {
           tx_warning = false;
@@ -318,7 +422,7 @@ int32_t meshcore_companion_app(void *args) {
         notice_start = furi_get_tick();
       } else if (key == InputKeyBack) {
         break;
-      } else if (key == InputKeyOk ||
+      } else if ((key == InputKeyOk && (paused || menu_action)) ||
                  (!paused && (key == InputKeyLeft || key == InputKeyRight))) {
         if (!paused) {
           subghz_devices_stop_async_rx(radio);

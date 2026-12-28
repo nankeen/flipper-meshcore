@@ -8,6 +8,30 @@ A MeshCore companion for the Flipper Zero using its stock CC1101 radio, with USB
 
 **Only transmit in a shielded RF test environment**, under appropriate authorization. Do not connect an external antenna or transmit over the air in a normal environment. TX is off by default and you need to explicitly enable it on-device.
 
+## Installation
+
+1. Install [uFBT](https://github.com/flipperdevices/flipperzero-ufbt) and connect
+   the Flipper Zero over USB.
+2. From the repository root, build the application:
+
+   ```sh
+   make firmware
+   ```
+
+   The resulting file is `app/dist/meshcore_companion.fap`.
+3. Copy the FAP to `/ext/apps/Sub-GHz/meshcore_companion.fap` on the Flipper
+   SD card using qFlipper or another Flipper file manager.
+4. On the Flipper, open **Apps → Sub-GHz → MeshCore Companion**.
+
+### Upgrading from MeshCore RX
+
+Before starting the renamed application, move
+`/ext/apps_data/meshcore_rx` to `/ext/apps_data/meshcore_companion` on the
+Flipper SD card. This preserves the existing identity, contacts and inbox.
+Starting with an empty data directory creates a new identity. After migrating,
+remove the old `meshcore_rx.fap` from `/ext/apps/Sub-GHz/` to avoid a duplicate
+app entry.
+
 ## Current scope
 
 - MeshCore companion over USB-C serial and BLE Nordic UART Service.
