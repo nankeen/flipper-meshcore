@@ -38,7 +38,7 @@ class Companion:
             raise RuntimeError("timed out reading companion response")
         return data
 
-    def request(self, payload):
+    def request(self, payload, pushes=None):
         self.serial.write(b"<" + struct.pack("<H", len(payload)) + payload)
         while True:
             if self.read_exact(1) != b">":
@@ -49,6 +49,8 @@ class Companion:
             response = self.read_exact(size)
             if response[0] < 0x80:  # unsolicited notifications may interleave
                 return response
+            if pushes is not None:
+                pushes.append(response)
 
 
 def expect(actual, expected):
@@ -91,6 +93,7 @@ def main():
     device = Companion(args.port)
     created = []
     try:
+        assert device.request(b"\x01" + bytes(7))[0] == 5
         for key in (SIGNED_KEY, PHONE_KEY):
             expect(get(device, key), bytes([1, 2]))  # NotFound
         created.append(SIGNED_KEY)
@@ -115,6 +118,12 @@ def main():
         expect(device.request(signed_update), b"\x00")
         verify_contact(device, signed_update)
         expect(device.request(bytes([17]) + SIGNED_KEY), bytes([11]) + ADVERT)
+        pushes = []
+        expect(device.request(bytes([13]) + SIGNED_KEY, pushes), b"\x00")
+        assert bytes([0x81]) + SIGNED_KEY in pushes
+        reset = bytearray(signed_update)
+        reset[35] = 0xff
+        verify_contact(device, reset)
 
         device.close()
         device = None
@@ -123,7 +132,7 @@ def main():
         after = verify_contact(device, updated)
         expect(after, before)
         expect(device.request(bytes([17]) + PHONE_KEY), bytes([1, 2]))
-        verify_contact(device, signed_update)
+        verify_contact(device, reset)
         expect(device.request(bytes([17]) + SIGNED_KEY), bytes([11]) + ADVERT)
         for key in reversed(created):
             expect(device.request(bytes([15]) + key), b"\x00")

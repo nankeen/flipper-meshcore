@@ -17,6 +17,8 @@ struct Endpoint {
   unsigned delivered, groups, completed, failed, acks;
   uint32_t ack, group_timestamp;
   bool on, reject_send;
+  uint8_t sf, path_len = EnginePathUnknown;
+  uint8_t path[EnginePathBytes];
 };
 
 static uint32_t ms(void *p) { return static_cast<Endpoint *>(p)->now; }
@@ -36,6 +38,9 @@ static bool send(void *p, const uint8_t *data, size_t len, bool) {
 static void finished(void *) {}
 static bool enabled(void *p) { return static_cast<Endpoint *>(p)->on; }
 static bool busy(void *) { return false; }
+static uint8_t spreading_factor(void *p) {
+  return static_cast<Endpoint *>(p)->sf;
+}
 static bool channel(void *, unsigned slot, uint8_t *hash, uint8_t key[16]) {
   if (slot != 3)
     return false;
@@ -57,6 +62,23 @@ static bool peer(void *p, unsigned slot, uint8_t hash, uint8_t key[32]) {
   memcpy(key, candidate, 32);
   return true;
 }
+static size_t path_bytes(uint8_t length) {
+  return (length & 63) * ((length >> 6) + 1);
+}
+static uint8_t load_path(void *p, const uint8_t key[32], uint8_t *path) {
+  auto &e = *static_cast<Endpoint *>(p);
+  assert(!memcmp(e.peer, key, 32));
+  if (e.path_len != EnginePathUnknown)
+    memcpy(path, e.path, path_bytes(e.path_len));
+  return e.path_len;
+}
+static void learn_path(void *p, const uint8_t key[32], const uint8_t *path,
+                       uint8_t length) {
+  auto &e = *static_cast<Endpoint *>(p);
+  assert(!memcmp(e.peer, key, 32));
+  memcpy(e.path, path, path_bytes(length));
+  e.path_len = length;
+}
 static bool message(void *p, const uint8_t key[32], uint32_t stamp, uint8_t,
                     const uint8_t *text, size_t len) {
   auto &e = *static_cast<Endpoint *>(p);
@@ -77,9 +99,12 @@ static void sent(void *p, bool ok) {
   else
     ++e.failed;
 }
-static const EngineHooks hooks = {ms,      utc,  random_bytes, send,  finished,
-                                  enabled, busy, channel,      group, peer,
-                                  message, ack,  sent};
+static const EngineHooks hooks = {
+    ms,         utc,     random_bytes, send,
+    finished,   enabled, busy,         spreading_factor,
+    channel,    group,   peer,         load_path,
+    learn_path, message, ack,          sent,
+};
 
 static void move(Endpoint &from, Endpoint &to) {
   assert(from.size);
@@ -88,8 +113,9 @@ static void move(Endpoint &from, Endpoint &to) {
   from.size = 0;
 }
 
-int main() {
+static void roundtrip(uint8_t sf) {
   Endpoint a{}, b{};
+  a.sf = b.sf = sf;
   b.group_timestamp = 1700000000;
   a.group_timestamp = b.group_timestamp + 1;
   uint8_t sa[32] = {1}, sb[32] = {2};
@@ -123,7 +149,7 @@ int main() {
   a.now += 300;
   engine_loop(b.engine);
   move(b, a);
-  assert(a.acks == 1 && a.ack == expected);
+  assert(a.acks == 1 && a.ack == expected && a.path_len == 0);
   assert(engine_direct(a.engine, a.peer, utc(nullptr) + 1, 0, text,
                        sizeof(text), &expected, &flood) &&
          !flood);
@@ -135,6 +161,37 @@ int main() {
   assert(b.size && (b.raw[0] & 3) == 1); // no route back: ACK must flood
   move(b, a);
   assert(a.acks == 2 && a.ack == expected && b.delivered == 2);
+
+  a.now += 350;
+  b.now = a.now;
+  engine_loop(a.engine);
+  assert(a.size && (a.raw[0] & 3) == 2);
+  move(a, b);
+  assert(b.path_len == 0); // reciprocal path learned by the original recipient
+  engine_free(b.engine);
+  b.engine = engine_alloc(sb, &hooks, &b);
+  assert(b.engine);
+  // A retry can carry the same delivery tag but a different extended attempt.
+  // Both replies must survive the sender's duplicate filter.
+  uint32_t original = 0;
+  const uint8_t attempts[] = {0, 4};
+  for (uint8_t attempt : attempts) {
+    assert(engine_direct(a.engine, a.peer, utc(nullptr) + 2, attempt, text,
+                         sizeof(text), &expected, &flood) &&
+           !flood);
+    if (!attempt)
+      original = expected;
+    else
+      assert(expected == original);
+    engine_loop(a.engine);
+    move(a, b);
+    a.now += 300;
+    b.now = a.now;
+    engine_loop(b.engine);
+    assert(b.size == 8 && (b.raw[0] & 3) == 2 && b.raw[6] == attempt);
+    move(b, a);
+    assert(a.ack == original && a.acks == (attempt ? 4u : 3u));
+  }
   assert(engine_group(a.engine, mesh_test_channel.key, mesh_test_channel.hash,
                       1700000000, "FZ: Test"));
   engine_loop(a.engine);
@@ -149,7 +206,7 @@ int main() {
   mesh_parse(&decoded, a.raw, a.size);
   assert(decoded.verified && !strcmp(decoded.text, "Alice"));
   move(a, b);
-  assert(a.completed == 4 && b.groups == 1 && !b.size);
+  assert(a.completed == 6 && b.groups == 1 && !b.size);
 
   // A live TX can defer one receive. The caller's scratch packet may be
   // reused immediately, and a second frame must not replace the first.
@@ -165,10 +222,11 @@ int main() {
   memset(incoming, 0, sizeof(incoming));
   engine_tx_result(a.engine, true);
   engine_loop(a.engine);
-  assert(a.completed == 5 && a.groups == 1);
+  assert(a.completed == 7 && a.groups == 1);
 
   // A radio handoff failure releases the packet and allows a later request.
   Endpoint c{};
+  c.sf = sf;
   c.on = true;
   c.reject_send = true;
   c.engine = engine_alloc(sa, &hooks, &c);
@@ -186,6 +244,11 @@ int main() {
 
   engine_free(a.engine);
   engine_free(b.engine);
-  puts("Engine: TX toggle, stock-radio bridge, flood DM, path return, routed "
-       "DM, ACK, group and signed advert passed");
+}
+
+int main() {
+  roundtrip(7);
+  roundtrip(8);
+  puts("Engine SF7/SF8: TX toggle, stock-radio bridge, flood DM, path return, "
+       "routed DM, ACK, group and signed advert passed");
 }

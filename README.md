@@ -35,13 +35,19 @@ app entry.
 ## Current scope
 
 - MeshCore companion over USB-C serial and BLE Nordic UART Service.
-- RX defaults to the UK/EU narrow profile (869.618 MHz, SF8, 62.5 kHz); US SF7 receive is also supported.
+- RX and experimental TX support 869.618 MHz, 62.5 kHz, CR4/8 with SF7 or
+  SF8 (default). Select the spreading factor in the connected MeshCore app's
+  radio settings. Changing it turns TX off; the Flipper's region settings
+  still apply.
 - 40 channel slots, including `Public` (slot 0) and `#test` (slot 1).
 - 100-contact file-backed index stored on SD. Unsolicited new-contact discovery
   is limited to eight adverts per minute; known-contact updates and manual imports
   are not limited.
 - 24-message persistent offline inbox.
-- Upstream MeshCore routing engine for adverts, channel messages, direct messages, path discovery, and acknowledgements.
+- Upstream MeshCore routing engine for adverts, channel messages, direct messages,
+  path discovery, and acknowledgements. Learned routes are saved with contacts
+  and reported to the connected app. Reset a contact's path in the MeshCore app
+  to send by flood again.
 - No repeater forwarding and no native LoRa transmit backend.
 
 ## Credits

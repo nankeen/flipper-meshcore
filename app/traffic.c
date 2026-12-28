@@ -2,6 +2,7 @@
 #include "traffic.h"
 #include "../tests/mesh_vectors.h"
 #include "mesh/packet.h"
+#include "phy/profile.h"
 #include "serial.h"
 #include <furi.h>
 #include <furi_hal.h>
@@ -66,18 +67,18 @@ static bool enqueue(Traffic *t, const Frame *frame, uint32_t timeout) {
 static bool append(File *file, const Frame *frame, const MeshPacket *packet) {
   char line[512];
   int n;
+  unsigned long frequency = radio_frequency(frame->sf);
   if (frame->tx_result) {
-    n = snprintf(
-        line, sizeof(line), "%lu TX 869618000 SF8 CR4/8 local %s%s | %s\n",
-        (unsigned long)frame->timestamp,
-        frame->app_tx ? (frame->ble ? "BLE " : "USB ") : "",
-        frame->token ? "mesh packet" : "#test FZ: Test", frame->tx_result);
+    n = snprintf(line, sizeof(line), "%lu TX %lu SF%u CR4/8 local %s%s | %s\n",
+                 (unsigned long)frame->timestamp, frequency, frame->sf,
+                 frame->app_tx ? (frame->ble ? "BLE " : "USB ") : "",
+                 frame->token ? "mesh packet" : "#test FZ: Test",
+                 frame->tx_result);
   } else {
     n = snprintf(line, sizeof(line),
                  "%lu RX %lu SF%u CR4/%u %d dBm %uB hdr=%02X hops=%u "
                  "mesh_time=%lu sig=%u channel_mac=%u | %s | %s\n",
-                 (unsigned long)frame->timestamp,
-                 frame->sf == RxSf8 ? 869618000UL : 910525000UL, frame->sf,
+                 (unsigned long)frame->timestamp, frequency, frame->sf,
                  frame->cr, frame->rssi, frame->length, frame->data[0],
                  packet->hops, (unsigned long)packet->timestamp,
                  packet->verified, packet->channel_mac, packet->label,
@@ -148,7 +149,7 @@ static int32_t consume(void *context) {
     MeshPacket packet = {0};
     if (!frame.tx_result) {
       companion_receive(t->companion, &packet, frame.data, frame.length,
-                        frame.timestamp);
+                        frame.timestamp, frame.sf);
     } else if (frame.token) {
       companion_result(t->companion, frame.token, frame.complete);
     }
@@ -222,10 +223,10 @@ bool traffic_receive(Traffic *t, const RxStream *rx, int rssi) {
   return enqueue(t, &frame, 0);
 }
 
-void traffic_tx(Traffic *t, const RadioRequest *request, const char *result,
-                bool complete) {
+void traffic_tx(Traffic *t, RxSf sf, const RadioRequest *request,
+                const char *result, bool complete) {
   Frame frame = {.timestamp = traffic_time(t),
-                 .sf = RxSf8,
+                 .sf = sf,
                  .tx_result = result,
                  .token = request ? request->token : 0,
                  .app_tx = request != NULL && request->app,

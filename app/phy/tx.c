@@ -5,13 +5,13 @@
 
 enum {
     SamplesPerChip = 8, // 500 ksample/s at 62.5 kHz bandwidth
-    Symbol = 256 * SamplesPerChip,
     Preamble = 32,
     Down = Preamble + 2, // after the two private sync symbols
-    RunCount = TxHalfCycles * TxPhases,
+    HeaderNibbles = 5,
+    CrcNibbles = 4,
+    FecSymbols = 8, // CR4/8
     Turn = 819200,
     Base = Turn / 50, // 10 kHz at 500 ksample/s
-    Sweep = Turn / (SamplesPerChip * 2 * Symbol),
     Slot = Turn / (2 * TxPhases),
 };
 
@@ -20,26 +20,29 @@ _Static_assert(sizeof(TxWave) < 4096, "TX heap budget");
 // Phase at sample t is t*(Base + t*Sweep). Locate each 1/20-turn crossing
 // to the nearest sample, then store the distance to the crossing half a
 // turn later. Thus every tenth entry is the next run of the same chirp.
-// Closing the 168.96-turn sweep at 169 turns resets phase by 0.04 turn
-// at the frequency wrap without changing the sweep rate or symbol time.
-static void make_runs(uint8_t* runs) {
+// Close the sweep at the nearest half-turn: 84.5 for SF7, 169 for SF8.
+// The iterator carries polarity across the wrap, including SF7's odd half-cycle count.
+static void make_runs(TxWave* wave) {
+    uint8_t* runs = wave->runs;
+    const unsigned run_count = wave->run_count;
+    const unsigned sweep = wave->sweep;
     uint16_t previous[TxPhases];
     unsigned sample = 0;
-    uint32_t midpoint = Base / 2 + Sweep / 4; // phase at sample + 0.5
-    for(unsigned edge = 0; edge < RunCount; ++edge) {
+    uint32_t midpoint = Base / 2 + sweep / 4; // phase at sample + 0.5
+    for(unsigned edge = 0; edge < run_count; ++edge) {
         while(midpoint < edge * Slot) {
             ++sample;
-            midpoint += Base + 2 * sample * Sweep;
+            midpoint += Base + 2 * sample * sweep;
         }
         unsigned phase = edge % TxPhases;
         if(edge < TxPhases)
-            runs[RunCount - TxPhases + phase] = sample;
+            runs[run_count - TxPhases + phase] = sample;
         else
             runs[edge - TxPhases] = sample - previous[phase];
         previous[phase] = sample;
     }
     for(unsigned i = 0; i < TxPhases; ++i)
-        runs[RunCount - TxPhases + i] += Symbol - previous[i];
+        runs[run_count - TxPhases + i] += wave->symbol_ticks - previous[i];
 }
 
 static uint8_t hamming(uint8_t n) {
@@ -48,25 +51,26 @@ static uint8_t hamming(uint8_t n) {
            ((a ^ c ^ d) << 7);
 }
 
-static void block(uint8_t* shifts, const uint8_t* nibbles, unsigned width) {
+static void block(
+    uint8_t* shifts, const uint8_t* nibbles, unsigned rows, unsigned stride, unsigned mask) {
     uint8_t words[8];
-    for(unsigned i = 0; i < width; ++i)
+    for(unsigned i = 0; i < rows; ++i)
         words[i] = hamming(nibbles[i]);
 
     // Diagonal interleave, inverse Gray mapping, then LoRa's one-bin offset.
-    for(unsigned i = 0; i < 8; ++i) {
+    for(unsigned i = 0; i < FecSymbols; ++i) {
         unsigned value = 0;
-        for(unsigned j = 0; j < width; ++j)
-            value |= ((words[(i + j) % width] >> i) & 1U) << j;
+        for(unsigned j = 0; j < rows; ++j)
+            value |= ((words[(i + j) % rows] >> i) & 1U) << j;
         value ^= value >> 1;
         value ^= value >> 2;
         value ^= value >> 4;
-        shifts[i] = (value * (width == 6 ? 4 : 1) + 1) % 256;
+        shifts[i] = (value * stride + 1) & mask;
     }
 }
 
-bool tx_prepare(TxWave* wave, const uint8_t* packet, size_t len) {
-    if(!wave || !packet || !len || len > 255) return false;
+bool tx_prepare(TxWave* wave, const uint8_t* packet, size_t len, uint8_t sf) {
+    if(!wave || !packet || !len || len > 255 || (sf != 7 && sf != 8)) return false;
 
     // Explicit header checksum columns for length bits 0..7; CR4/8 + CRC
     // contributes 0x0e. Use the run buffer as scratch until FEC is done.
@@ -83,8 +87,8 @@ bool tx_prepare(TxWave* wave, const uint8_t* packet, size_t len) {
     uint8_t white = 0xff;
     for(unsigned i = 0; i < len; ++i) {
         uint8_t byte = packet[i] ^ white;
-        nibbles[5 + 2 * i] = byte & 15;
-        nibbles[6 + 2 * i] = byte >> 4;
+        nibbles[HeaderNibbles + 2 * i] = byte & 15;
+        nibbles[HeaderNibbles + 2 * i + 1] = byte >> 4;
         white = (white << 1) |
                 (((white >> 7) ^ (white >> 5) ^ (white >> 4) ^ (white >> 3)) & 1);
     }
@@ -98,25 +102,31 @@ bool tx_prepare(TxWave* wave, const uint8_t* packet, size_t len) {
     }
     crc ^= packet[len - 1];
     if(len > 1) crc ^= (uint16_t)packet[len - 2] << 8;
-    for(unsigned i = 0; i < 4; ++i)
-        nibbles[5 + 2 * len + i] = (crc >> (4 * i)) & 15;
+    for(unsigned i = 0; i < CrcNibbles; ++i)
+        nibbles[HeaderNibbles + 2 * len + i] = (crc >> (4 * i)) & 15;
 
-    // The sixth header nibble carries the first whitened payload nibble.
-    unsigned blocks = (2 * len + 4 - 1 + 7) / 8;
-    unsigned used = 5 + 2 * len + 4;
-    memset(nibbles + used, 0, 6 + blocks * 8 - used);
+    // SF8 has room for one payload nibble in the header block; SF7 has none.
+    const unsigned header_rows = sf - 2;
+    const unsigned used = HeaderNibbles + 2 * len + CrcNibbles;
+    const unsigned blocks = (used - header_rows + sf - 1) / sf;
+    const unsigned chips = 1u << sf;
+    memset(nibbles + used, 0, header_rows + blocks * sf - used);
     memset(wave->shifts, 0, Preamble);
     wave->shifts[Preamble] = 8; // private sync 0x12
     wave->shifts[Preamble + 1] = 16;
     wave->shifts[Down] = 0;
-    block(wave->shifts + Down + 1, nibbles, 6);
+    uint8_t* shifts = wave->shifts + Down + 1;
+    block(shifts, nibbles, header_rows, 4, chips - 1);
     for(unsigned i = 0; i < blocks; ++i)
-        block(wave->shifts + Down + 9 + i * 8, nibbles + 6 + i * 8, 8);
+        block(shifts + (1 + i) * FecSymbols, nibbles + header_rows + i * sf, sf, 1, chips - 1);
 
-    make_runs(wave->runs);
-    wave->count = Down + 1 + 8 * (1 + blocks);
+    wave->symbol_ticks = chips * SamplesPerChip;
+    wave->sweep = Turn / (SamplesPerChip * 2 * wave->symbol_ticks);
+    wave->run_count = (TxHalfCycles * TxPhases) >> (8 - sf);
+    make_runs(wave);
+    wave->count = Down + 1 + FecSymbols * (1 + blocks);
     wave->symbol = wave->edge = 0;
-    wave->remaining = Symbol;
+    wave->remaining = wave->symbol_ticks;
     wave->high = true;
     return true;
 }
@@ -127,24 +137,26 @@ uint32_t tx_next(TxWave* wave, bool* level) {
     wave->high = !wave->high;
 
     unsigned edge = wave->edge;
+    const unsigned run_count = wave->run_count;
     unsigned ticks;
     if(wave->symbol == Down) {
         // Play the same sweep backwards. Merge the last partial run of
         // the quarter-symbol into its neighbour rather than emit a runt.
-        edge = (edge ? edge : RunCount) - TxPhases;
+        edge = (edge ? edge : run_count) - TxPhases;
         ticks = wave->runs[edge];
         if(wave->remaining < ticks + 3) ticks = wave->remaining;
     } else {
         ticks = wave->runs[edge];
         edge += TxPhases;
-        if(edge >= RunCount) edge -= RunCount;
+        if(edge >= run_count) edge -= run_count;
     }
     wave->remaining -= ticks;
     if(!wave->remaining && ++wave->symbol < wave->count) {
         // Rotate to the nearest template edge (at most one sample away).
         unsigned t = wave->shifts[wave->symbol] * SamplesPerChip;
-        edge = (t * (Base + t * Sweep) + Slot / 2) / Slot;
-        wave->remaining = wave->symbol == Down ? 2 * Symbol + Symbol / 4 : Symbol;
+        edge = (t * (Base + t * wave->sweep) + Slot / 2) / Slot;
+        unsigned symbol_ticks = wave->symbol_ticks;
+        wave->remaining = wave->symbol == Down ? 2 * symbol_ticks + symbol_ticks / 4 : symbol_ticks;
     }
     wave->edge = edge;
     return ticks * 2;

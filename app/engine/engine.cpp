@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "engine.h"
+#include "../phy/profile.h"
 #include "vendor/Mesh.h"
 #include <new>
 #include <stdlib.h>
@@ -21,7 +22,7 @@ enum {
   PoolSize = 8,
   MaxContacts = 100,
   MatchSlots = 8,
-  PathSlots = 8,
+  AckDelay = 200,
   MaxChannels = 40
 };
 struct Pool : mesh::PacketManager {
@@ -163,9 +164,7 @@ struct Bridge : mesh::Radio {
     return n;
   }
   uint32_t getEstAirtimeFor(int len) override {
-    // Stock TX: 32 preamble, 2 sync, 2.25 downchirps at SF8/BW62.5,
-    // followed by the 8 header symbols and CR4/8 FEC blocks.
-    return (181248u + ((2u * len + 10u) / 8u) * 32768u + 999u) / 1000u;
+    return (radio_airtime_us(p.io.sf(p.ctx), len) + 999u) / 1000u;
   }
   float packetScore(float, int) override { return 1.0f; } // No SNR estimator.
   bool startSendRaw(const uint8_t *data, int len) override {
@@ -193,10 +192,7 @@ static uint32_t get32(const uint8_t *p) {
 } // namespace
 
 struct Engine final : Platform, Bridge, Pool, Seen, mesh::Mesh {
-  struct Route {
-    uint8_t key[32], path[MAX_PATH_SIZE], length;
-  } routes[PathSlots]{};
-  unsigned route_head = 0;
+  static_assert(EnginePathBytes == MAX_PATH_SIZE);
   mesh::Packet *app_packet = nullptr;
   // The earliest due packet is chosen by the Dispatcher. Inform the radio
   // whether it will send an app request or an autonomous response.
@@ -282,28 +278,18 @@ struct Engine final : Platform, Bridge, Pool, Seen, mesh::Mesh {
   }
 
   void onAckRecv(mesh::Packet *, uint32_t tag) override { io.ack(ctx, tag); }
-  Route *route(const uint8_t key[32]) {
-    for (auto &entry : routes)
-      if (!memcmp(entry.key, key, 32))
-        return &entry;
-    return nullptr;
-  }
   bool onPeerPathRecv(mesh::Packet *, int index, const uint8_t *, uint8_t *path,
                       uint8_t length, uint8_t type, uint8_t *extra,
                       uint8_t extra_len) override {
     if (!mesh::Packet::isValidPathLen(length))
       return false;
     const uint8_t *key = matches[index].key;
-    auto *entry = route(key);
-    if (!entry) {
-      entry = &routes[route_head];
-      route_head = (route_head + 1) % PathSlots;
-    }
-    memcpy(entry->key, key, 32);
-    entry->length = mesh::Packet::copyPath(entry->path, path, length);
+    io.learn_path(ctx, key, path, length);
     if (type == PAYLOAD_TYPE_ACK && extra_len >= 4)
       io.ack(ctx, get32(extra));
-    return false; // No unsolicited reciprocal flood.
+    // The vendor responds to a flood PATH with one direct reciprocal PATH.
+    // A direct PATH never generates another response.
+    return io.tx_enabled(ctx);
   }
   void onPeerDataRecv(mesh::Packet *packet, uint8_t type, int index,
                       const uint8_t *secret, uint8_t *data,
@@ -322,34 +308,37 @@ struct Engine final : Platform, Bridge, Pool, Seen, mesh::Mesh {
                     end - 5) ||
         !io.tx_enabled(ctx))
       return;
-    uint8_t tag[4];
-    mesh::Utils::sha256(tag, sizeof(tag), data, static_cast<int>(end), key,
-                        PUB_KEY_SIZE);
+    // Keep the 4-byte delivery tag. The extended attempt and a random byte
+    // distinguish ACK packets when a retry repeats the same delivery tag.
+    uint8_t tag[6];
+    mesh::Utils::sha256(tag, 4, data, static_cast<int>(end), key, PUB_KEY_SIZE);
+    tag[4] = end + 1 < len ? data[end + 1] : 0;
+    io.random(ctx, tag + 5, 1);
     mesh::Identity peer;
     memcpy(peer.pub_key, key, 32);
     if (packet->isRouteFlood()) {
       if (auto *answer =
               createPathReturn(peer, secret, packet->path, packet->path_len,
                                PAYLOAD_TYPE_ACK, tag, sizeof(tag)))
-        sendFlood(answer, 100);
+        sendFlood(answer, AckDelay, packet->getPathHashSize());
     } else if (auto *answer = createAck(tag, sizeof(tag))) {
-      auto *learned = route(key);
-      if (learned)
-        sendDirect(answer, learned->path, learned->length, 100);
+      uint8_t path[EnginePathBytes];
+      uint8_t length = io.load_path(ctx, key, path);
+      if (mesh::Packet::isValidPathLen(length))
+        sendDirect(answer, path, length, AckDelay);
       else
-        sendFlood(answer, 100);
+        sendFlood(answer, AckDelay);
     }
   }
-  bool start(mesh::Packet *packet, const Route *path, bool flood) {
+  bool start(mesh::Packet *packet, const uint8_t *path = nullptr,
+             uint8_t length = EnginePathUnknown) {
     if (!packet)
       return false;
     app_packet = packet;
-    if (path)
-      sendDirect(packet, path->path, path->length);
-    else if (flood)
-      sendFlood(packet);
+    if (mesh::Packet::isValidPathLen(length))
+      sendDirect(packet, path, length);
     else
-      sendZeroHop(packet);
+      sendFlood(packet);
     // The vendor send methods release rejected packets synchronously.
     if (Pool::find(packet)->state == Free) {
       app_packet = nullptr;
@@ -401,7 +390,7 @@ void engine_tx_result(Engine *e, bool success) {
 }
 bool engine_advert(Engine *e, const uint8_t *data, size_t len) {
   return e && e->available() &&
-         e->start(e->createAdvert(e->self_id, data, len), nullptr, true);
+         e->start(e->createAdvert(e->self_id, data, len));
 }
 bool engine_group(Engine *e, const uint8_t key[16], uint8_t hash,
                   uint32_t timestamp, const char *text) {
@@ -418,13 +407,12 @@ bool engine_group(Engine *e, const uint8_t key[16], uint8_t hash,
   channel.hash[0] = hash;
   memcpy(channel.secret, key, 16);
   return e->start(
-      e->createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, channel, data, n + 5),
-      nullptr, true);
+      e->createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, channel, data, n + 5));
 }
 bool engine_direct(Engine *e, const uint8_t key[32], uint32_t timestamp,
                    uint8_t attempt, const uint8_t *text, size_t len,
                    uint32_t *tag, bool *flood) {
-  if (!e || !e->available() || !len || len > 159 || attempt > 3)
+  if (!e || !e->available() || !len || len > (attempt > 3 ? 157u : 159u))
     return false;
   mesh::Identity peer;
   memcpy(peer.pub_key, key, 32);
@@ -432,15 +420,21 @@ bool engine_direct(Engine *e, const uint8_t key[32], uint32_t timestamp,
   if (!e->self_id.calcSharedSecret(secret, key))
     return false;
   put32(data, timestamp);
-  data[4] = attempt;
+  data[4] = attempt & 3;
   memcpy(data + 5, text, len);
   uint8_t digest[4];
-  mesh::Utils::sha256(digest, sizeof(digest), data, len + 5, e->self_id.pub_key,
+  size_t size = len + 5;
+  mesh::Utils::sha256(digest, sizeof(digest), data, size, e->self_id.pub_key,
                       PUB_KEY_SIZE);
   *tag = get32(digest);
-  auto *path = e->route(key);
-  *flood = !path;
+  if (attempt > 3) {
+    data[size++] = 0;
+    data[size++] = attempt;
+  }
+  uint8_t path[EnginePathBytes];
+  uint8_t length = e->io.load_path(e->ctx, key, path);
+  *flood = !mesh::Packet::isValidPathLen(length);
   return e->start(
-      e->createDatagram(PAYLOAD_TYPE_TXT_MSG, peer, secret, data, len + 5),
-      path, true);
+      e->createDatagram(PAYLOAD_TYPE_TXT_MSG, peer, secret, data, size), path,
+      length);
 }

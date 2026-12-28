@@ -29,7 +29,7 @@ build/engine-%.o: app/mesh/%.c $(MESH_HEADERS)
 	mkdir -p build
 	$(CC) -std=c11 $(CFLAGS) -c $< -o $@
 
-build/test_engine: tests/test_engine.cpp $(ENGINE) $(ENGINE_HEADERS) $(ENGINE_C)
+build/test_engine: tests/test_engine.cpp $(ENGINE) $(ENGINE_HEADERS) app/phy/profile.h $(ENGINE_C)
 	mkdir -p build
 	$(CXX) -std=c++17 $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@
 
@@ -38,7 +38,7 @@ build/test_mesh build/test_identity: build/%: tests/%.c $(MESH) $(MESH_HEADERS)
 	mkdir -p build
 	$(CC) -std=c11 $(CFLAGS) $(filter %.c,$^) -o $@
 
-build/tx_host: tests/tx_host.c app/phy/tx.c app/phy/tx.h $(MESH) $(MESH_HEADERS)
+build/tx_host: tests/tx_host.c app/phy/tx.c app/phy/tx.h app/phy/profile.h $(MESH) $(MESH_HEADERS)
 	mkdir -p build
 	$(CC) -std=c11 $(CFLAGS) $(filter %.c,$^) -o $@
 

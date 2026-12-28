@@ -22,7 +22,7 @@ const char *traffic_check(Traffic *traffic);
 uint32_t traffic_time(const Traffic *traffic);
 bool traffic_receive(Traffic *traffic, const RxStream *rx, int rssi);
 Companion *traffic_companion(Traffic *traffic);
-void traffic_tx(Traffic *traffic, const RadioRequest *request,
+void traffic_tx(Traffic *traffic, RxSf sf, const RadioRequest *request,
                 const char *result, bool complete);
 // Age zero means newest. Return number of entries and a consistent snapshot.
 unsigned traffic_read(Traffic *traffic, unsigned age, TrafficEntry *entry,

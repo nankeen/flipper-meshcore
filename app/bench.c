@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "bench.h"
+#include "phy/profile.h"
 #include <furi.h>
 #include <furi/core/memmgr_heap.h>
 #include <furi_hal.h>
@@ -12,8 +13,8 @@ static const uint8_t ook[] = {
     0x12, 0x30, 0x13, 0x00, 0x14, 0x00, 0x18, 0x18, 0x1D, 0x91, 0x21, 0xB6,
     0x22, 0x11, 0,    0,    0,    0x03, 0,    0,    0,    0,    0,    0};
 
-// CC1101 PA settings for 868 MHz, from Flipper firmware cc1101_configs.c.
-// These are nominal carrier levels, not measured LoRa sideband power.
+// CC1101 PA settings from Flipper's 868 MHz table. These are nominal
+// carrier levels, not measured LoRa sideband power.
 static const struct {
   int8_t dbm;
   uint8_t reg;
@@ -37,27 +38,29 @@ enum {
   ServiceReserve = 3072,
 };
 
-static bool allowed(void) {
-  // Check the carrier, desired upper band and the first mirror. Never
-  // replace the firmware's region or assume tuning implies permission.
-  return furi_hal_region_is_frequency_allowed(TX_CARRIER_HZ) &&
-         furi_hal_region_is_frequency_allowed(TX_CARRIER_HZ - 72500) &&
-         furi_hal_region_is_frequency_allowed(TX_CARRIER_HZ + 72500) &&
-         furi_hal_region_is_frequency_allowed(869618000);
+static bool allowed(uint32_t carrier) {
+  // Protect both the desired sideband and its first mirror.
+  return furi_hal_region_is_frequency_allowed(carrier) &&
+         furi_hal_region_is_frequency_allowed(carrier - RadioTxSidebandEdge) &&
+         furi_hal_region_is_frequency_allowed(carrier + RadioTxSidebandEdge);
 }
 
-const char *bench_prepare(TxWave **wave, const uint8_t *packet, size_t len) {
+bool bench_tx_allowed(uint8_t sf) {
+  uint32_t carrier = radio_tx_carrier(sf);
+  return carrier && allowed(carrier);
+}
+
+const char *bench_prepare(TxWave **wave, const uint8_t *packet, size_t len,
+                          uint8_t sf) {
+  if (!bench_tx_allowed(sf))
+    return "Region blocked";
   if (memmgr_heap_get_max_free_block() < sizeof(TxWave) + 64 ||
       memmgr_get_free_heap() < sizeof(TxWave) + DmaBytes + ServiceReserve)
     return "Low TX memory";
   TxWave *prepared = malloc(sizeof(*prepared));
-  if (!tx_prepare(prepared, packet, len)) {
+  if (!tx_prepare(prepared, packet, len, sf)) {
     free(prepared);
     return "Waveform failed";
-  }
-  if (!allowed()) {
-    free(prepared);
-    return "Wave OK; region blocks";
   }
   *wave = prepared;
   return NULL;
@@ -69,9 +72,10 @@ static LevelDuration next_pulse(void *context) {
   return us ? level_duration_make(high, us) : level_duration_reset();
 }
 
-const char *bench_send(TxWave *wave, int nominal_dbm, bool *complete) {
+const char *bench_send(TxWave *wave, uint8_t sf, int nominal_dbm,
+                       bool *complete) {
   *complete = false;
-  if (!allowed())
+  if (!bench_tx_allowed(sf))
     return "Region blocked";
   if (memmgr_heap_get_max_free_block() < DmaBytes + 64 ||
       memmgr_get_free_heap() < DmaBytes + ServiceReserve)
@@ -79,8 +83,9 @@ const char *bench_send(TxWave *wave, int nominal_dbm, bool *complete) {
   furi_hal_subghz_load_custom_preset(ook);
   const uint8_t pa[8] = {0, power_levels[power_index(nominal_dbm)].reg};
   furi_hal_subghz_load_patable(pa);
-  uint32_t actual = furi_hal_subghz_set_frequency_and_path(TX_CARRIER_HZ);
-  if (!furi_hal_region_is_frequency_allowed(actual))
+  uint32_t actual =
+      furi_hal_subghz_set_frequency_and_path(radio_tx_carrier(sf));
+  if (!allowed(actual))
     return "Region blocked";
   if (!furi_hal_subghz_start_async_tx(next_pulse, wave))
     return "TX start failed";
@@ -90,5 +95,5 @@ const char *bench_send(TxWave *wave, int nominal_dbm, bool *complete) {
     furi_delay_tick(1);
   *complete = furi_hal_subghz_is_async_tx_complete();
   furi_hal_subghz_stop_async_tx();
-  return *complete ? "TX done; no ACK" : "TX timed out";
+  return *complete ? "TX complete" : "TX timed out";
 }

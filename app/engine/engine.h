@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 typedef struct Engine Engine;
+enum { EnginePathBytes = 64, EnginePathUnknown = 0xff };
 typedef struct {
   uint32_t (*ms)(void *context);
   uint32_t (*utc)(void *context);
@@ -17,10 +18,16 @@ typedef struct {
   void (*tx_finished)(void *context);
   bool (*tx_enabled)(void *context);
   bool (*rx_busy)(void *context);
+  uint8_t (*sf)(void *context); // Selected 62.5 kHz radio profile: 7 or 8.
   bool (*channel)(void *context, unsigned slot, uint8_t *hash, uint8_t key[16]);
   void (*group)(void *context, unsigned slot, uint32_t timestamp, uint8_t path,
                 const uint8_t *text, size_t len);
   bool (*peer)(void *context, unsigned slot, uint8_t hash, uint8_t key[32]);
+  // Packed path length, or EnginePathUnknown. A zero-hop route is valid.
+  uint8_t (*load_path)(void *context, const uint8_t key[32],
+                       uint8_t path[EnginePathBytes]);
+  void (*learn_path)(void *context, const uint8_t key[32], const uint8_t *path,
+                     uint8_t length);
   bool (*message)(void *context, const uint8_t key[32], uint32_t timestamp,
                   uint8_t path, const uint8_t *text, size_t len);
   void (*ack)(void *context, uint32_t tag);

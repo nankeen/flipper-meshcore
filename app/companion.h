@@ -11,7 +11,7 @@ typedef struct {
   uint32_t generation, tx_epoch, token;
   bool ble, app;
   int8_t tx_power;
-  uint8_t size;
+  uint8_t size, sf;
   uint8_t bytes[255];
 } RadioRequest;
 
@@ -23,13 +23,12 @@ void companion_start(Companion *c, Storage *storage, FuriEventFlag *events);
 void companion_stop(Companion *c);
 void companion_poll(Companion *c, uint32_t flags);
 void companion_receive(Companion *c, MeshPacket *packet, const uint8_t *data,
-                       size_t len, uint32_t received);
+                       size_t len, uint32_t received, RxSf sf);
 void companion_result(Companion *c, uint32_t token, bool complete);
 void companion_tick(Companion *c);
 // The RF thread owns the toggle and checks it again immediately before TX.
 const char *companion_status(Companion *c);
 RxSf companion_band(const Companion *c);
-void companion_select_band(Companion *c, RxSf sf);
 void companion_rx_busy(Companion *c, bool busy);
 bool companion_set_tx(Companion *c, bool enable);
 bool companion_tx_enabled(const Companion *c);

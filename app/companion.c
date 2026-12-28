@@ -10,6 +10,7 @@
 #include "mesh/crypto_port.h"
 #include "mesh/identity.h"
 #include "node.h"
+#include "phy/profile.h"
 #include "serial.h"
 #include "traffic.h"
 #include <stdatomic.h>
@@ -27,7 +28,7 @@ enum {
 enum { Unsupported = 1, NotFound, Full, BadState, FileError, Illegal };
 enum { Starting, Ready, Active, NoUsb, NoIdentity };
 typedef struct {
-  uint8_t key[32], type, flags, path_len, path[64];
+  uint8_t key[32], type, flags, path_len, path[EnginePathBytes];
   char name[32];
   uint32_t timestamp, latitude, longitude, modified;
 } Contact;
@@ -128,7 +129,7 @@ static void contact_path(char path[64], unsigned i) {
 static void contact_from_advert(Contact *ct, const MeshPacket *p,
                                 uint32_t modified) {
   memset(ct, 0, sizeof(*ct));
-  ct->path_len = 0xff;
+  ct->path_len = EnginePathUnknown;
   memcpy(ct->key, p->key, 32);
   ct->type = p->advert_type;
   memcpy(ct->name, p->text, sizeof(ct->name));
@@ -254,7 +255,8 @@ static void contacts_index_load(Companion *c) {
   }
 }
 
-static int find(const Companion *c, const uint8_t *key) {
+static int find_record(const Companion *c, const uint8_t *key,
+                       ContactRecord *record) {
   bool unreadable = false;
   for (int i = 0; i < MaxContacts; ++i) {
     const ContactIndexEntry *entry = &c->contact_index[i];
@@ -265,14 +267,26 @@ static int find(const Companion *c, const uint8_t *key) {
       unreadable = true;
     } else if (entry->modified &&
                !memcmp(key, entry->prefix, sizeof(entry->prefix))) {
-      Contact contact;
-      if (!load_contact(c, i, &contact))
+      if (!read_contact_record(c, i, record) || !record->active)
         unreadable = true;
-      else if (!memcmp(key, contact.key, 32))
+      else if (!memcmp(key, record->contact.key, 32))
         return i;
     }
   }
   return unreadable ? -2 : -1;
+}
+
+static int find(const Companion *c, const uint8_t *key) {
+  ContactRecord record;
+  return find_record(c, key, &record);
+}
+
+static size_t path_bytes(uint8_t length) {
+  return (length & 63) * ((length >> 6) + 1);
+}
+
+static bool path_valid(uint8_t length) {
+  return (length >> 6) < 3 && path_bytes(length) <= EnginePathBytes;
 }
 
 static void contact_frame(uint8_t buf[ContactSize], const Contact *ct,
@@ -303,14 +317,54 @@ static void broadcast_contact(Companion *c, const Contact *ct, uint8_t code) {
   if (c->ble_started)
     ble_send(c->ble, buf, sizeof(buf));
 }
-static void broadcast_advert(Companion *c, const uint8_t *key) {
-  uint8_t buf[33] = {0x80};
+static void broadcast_peer(Companion *c, uint8_t code, const uint8_t *key) {
+  uint8_t buf[33] = {code};
   memcpy(buf + 1, key, 32);
   if (c->usb_started)
     serial_reply(&c->usb, buf, sizeof(buf));
   if (c->ble_started)
     ble_send(c->ble, buf, sizeof(buf));
 }
+static uint8_t set_path(Companion *c, const uint8_t key[32],
+                        const uint8_t *path, uint8_t length) {
+  ContactRecord record;
+  int i = find_record(c, key, &record);
+  if (i < 0)
+    return i == -2 ? FileError : NotFound;
+  Contact *ct = &record.contact;
+  size_t bytes = length == EnginePathUnknown ? 0 : path_bytes(length);
+  if (ct->path_len == length && (!bytes || !memcmp(ct->path, path, bytes)))
+    return 0;
+  ct->path_len = length;
+  memset(ct->path, 0, sizeof(ct->path));
+  if (bytes)
+    memcpy(ct->path, path, bytes);
+  uint32_t now = companion_time(c);
+  ct->modified = now > c->lastmod ? now : c->lastmod + 1;
+  if (!ct->modified || !write_contact_record(c, i, &record))
+    return FileError;
+  index_contact(c, i, ct->key, ct->modified);
+  broadcast_peer(c, 0x81,
+                 ct->key); // PUSH_PATH_UPDATED, then client can GET_CONTACT.
+  return 0;
+}
+
+static uint8_t engine_load_path(void *context, const uint8_t key[32],
+                                uint8_t path[EnginePathBytes]) {
+  ContactRecord record;
+  if (find_record(context, key, &record) < 0 ||
+      !path_valid(record.contact.path_len))
+    return EnginePathUnknown;
+  memcpy(path, record.contact.path, path_bytes(record.contact.path_len));
+  return record.contact.path_len;
+}
+
+static void engine_learn_path(void *context, const uint8_t key[32],
+                              const uint8_t *path, uint8_t length) {
+  if (set_path(context, key, path, length))
+    FURI_LOG_W("MeshContact", "Could not persist learned path");
+}
+
 static void list_contacts(Companion *c, uint32_t since) {
   uint8_t buf[5] = {2};
   unsigned count = 0;
@@ -386,19 +440,19 @@ static uint8_t learn(Companion *c, const MeshPacket *p, uint32_t received,
     if (fresh)
       broadcast_contact(c, &updated, 0x8a);
     else
-      broadcast_advert(c, p->key);
+      broadcast_peer(c, 0x80, p->key);
   }
   return 0;
 }
 
 void companion_receive(Companion *c, MeshPacket *p, const uint8_t *data,
-                       size_t len, uint32_t received) {
+                       size_t len, uint32_t received, RxSf sf) {
   mesh_parse_channels(p, data, len, c->channels, MaxChannels);
   if (c->status == NoIdentity)
     return;
   // The companion handles adverts; the engine has no advert callback and
   // forwarding is disabled, so processing them there only repeats verification.
-  if (p->type != 4)
+  if (p->type != 4 && sf == companion_band(c))
     engine_rx(c->engine, data, len);
   if (p->verified)
     learn(c, p, received, true);
@@ -585,6 +639,8 @@ static bool engine_enabled(void *context) {
   return companion_tx_enabled(context);
 }
 
+static uint8_t engine_sf(void *context) { return companion_band(context); }
+
 static bool engine_send(void *context, const uint8_t *bytes, size_t len,
                         bool app) {
   Companion *c = context;
@@ -593,6 +649,7 @@ static bool engine_send(void *context, const uint8_t *bytes, size_t len,
   RadioRequest r = {.app = app,
                     .tx_power = c->tx_power,
                     .size = len,
+                    .sf = companion_band(c),
                     .tx_epoch = app ? c->pending_epoch : c->tx_epoch};
   if (app) {
     r.ble = c->pending_ble;
@@ -672,9 +729,12 @@ static const EngineHooks engine_hooks = {
     .tx_finished = engine_tx_finished,
     .tx_enabled = engine_enabled,
     .rx_busy = engine_rx_busy,
+    .sf = engine_sf,
     .channel = engine_channel,
     .group = engine_group_recv,
     .peer = engine_peer,
+    .load_path = engine_load_path,
+    .learn_path = engine_learn_path,
     .message = engine_message,
     .ack = engine_ack,
     .sent = engine_sent,
@@ -687,8 +747,7 @@ static void submit(Companion *c, const uint8_t *cmd, size_t len) {
 
   bool queued;
   if (cmd[0] == 2) {
-    if (len < 14 || cmd[1] || cmd[2] > 3 ||
-        !mesh_text_valid(cmd + 13, len - 13))
+    if (len < 14 || cmd[1] || !mesh_text_valid(cmd + 13, len - 13))
       return status(c, Illegal);
     int peer = -1;
     for (unsigned i = 0; i < MaxContacts; ++i) {
@@ -782,7 +841,7 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
     buf[45] = c->share_location;
     buf[47] = c->manual_contacts;
     uint8_t sf = c->sf;
-    put32(buf + 48, sf == RxSf8 ? 869618 : 910525);
+    put32(buf + 48, radio_frequency(sf) / 1000u);
     put32(buf + 52, 62500);
     buf[56] = sf;
     buf[57] = 8;
@@ -829,8 +888,7 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
   }
   case 9: { // ADD_UPDATE_CONTACT, with optional upstream last-modified time.
     if ((len != 144 && len != 148) ||
-        (cmd[35] != 0xff &&
-         ((cmd[35] >> 6) == 3 || (cmd[35] & 63) * ((cmd[35] >> 6) + 1) > 64)) ||
+        (cmd[35] != EnginePathUnknown && !path_valid(cmd[35])) ||
         !location_valid(cmd + 136))
       break;
     static const uint8_t zero_key[32] = {0};
@@ -882,11 +940,15 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
       break;
     uint32_t freq = get32(cmd + 1);
     uint8_t sf = cmd[9];
-    if (!((freq == 869618 && sf == RxSf8) || (freq == 910525 && sf == RxSf7)))
+    uint32_t profile = radio_frequency(sf);
+    if (!profile || freq != profile / 1000u)
       break;
     if (!saved_struct_save(TRAFFIC_DIR "/radio.bin", &sf, sizeof(sf), 0x52, 1))
       return status(c, FileError);
-    companion_select_band(c, sf);
+    if (sf != c->sf) {
+      companion_set_tx(c, false);
+      c->sf = sf;
+    }
     return status(c, 0);
   }
   case 12: { // Select a nominal PA level without exceeding the request.
@@ -905,6 +967,10 @@ static void command(void *context, const uint8_t *cmd, size_t len) {
     }
     return status(c, 0);
   }
+  case 13: // RESET_PATH: fall back to flood for this contact.
+    if (len != 33)
+      break;
+    return status(c, set_path(c, cmd + 1, NULL, EnginePathUnknown));
   case 14: // SET_ADVERT_LATLON; optional altitude is reserved upstream.
     if (len < 9 || !location_valid(cmd + 1))
       break;
@@ -1094,8 +1160,8 @@ void companion_start(Companion *c, Storage *storage, FuriEventFlag *events) {
     c->share_location = prefs[1];
   }
   if (saved_struct_load(TRAFFIC_DIR "/radio.bin", &sf, sizeof(sf), 0x52, 1) &&
-      (sf == RxSf7 || sf == RxSf8))
-    companion_select_band(c, sf);
+      radio_frequency(sf))
+    c->sf = sf;
   for (unsigned i = 0; i < MaxChannels; ++i) {
     uint8_t record[48];
     if (load_channel(c, i, record))
@@ -1154,19 +1220,10 @@ const char *companion_status(Companion *c) {
   return labels[c->status];
 }
 RxSf companion_band(const Companion *c) { return c->sf; }
-void companion_select_band(Companion *c, RxSf sf) {
-  if (c->sf != (unsigned)sf) {
-    companion_set_tx(c, false);
-    c->sf = sf;
-  }
-}
 void companion_rx_busy(Companion *c, bool busy) { c->rx_busy = busy; }
-bool companion_tx_enabled(const Companion *c) {
-  return c->tx_enabled && c->sf == RxSf8;
-}
+bool companion_tx_enabled(const Companion *c) { return c->tx_enabled; }
 bool companion_set_tx(Companion *c, bool enable) {
-  bool on = enable && (c->status == Active || c->status == Ready) &&
-            c->engine && c->sf == RxSf8;
+  bool on = enable && (c->status == Active || c->status == Ready) && c->engine;
   if (!on && atomic_exchange(&c->tx_enabled, false))
     ++c->tx_epoch;
   if (on)
@@ -1175,6 +1232,7 @@ bool companion_set_tx(Companion *c, bool enable) {
 }
 bool companion_can_send(const Companion *c, const RadioRequest *r) {
   return companion_tx_enabled(c) && r->tx_epoch == c->tx_epoch &&
+         r->sf == companion_band(c) &&
          (!r->token || r->token == c->live_token) &&
          (!r->app ||
           (attached(c, r->ble) && r->generation == session(c, r->ble)));
